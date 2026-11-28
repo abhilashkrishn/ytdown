@@ -2272,6 +2272,8 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
         file_record = active_file_map.get(file_id)
         if not file_record:
             job_manager.expire_job_asset(job_id=job_id, file_id=file_id)
+            if job_id:
+                diagnostic_logger.deactivate_job(job_id)
             raise HTTPException(status_code=404, detail="Asset expired, invalid, or already downloaded.")
 
         if job_id:
@@ -2309,6 +2311,8 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
             file_record["active_streams"] = max(0, file_record["active_streams"] - 1)
             active_file_map.pop(file_id, None)
             job_manager.expire_job_asset(job_id=resolved_job_id, file_id=file_id)
+            if resolved_job_id:
+                diagnostic_logger.deactivate_job(resolved_job_id)
             raise HTTPException(status_code=404, detail="Asset no longer exists on disk.")
 
     # Flag indicating whether cleanup responsibility has been transferred to response callbacks / Nginx registration

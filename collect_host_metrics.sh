@@ -350,13 +350,13 @@ run_host_sampler() {
                         tot = du + dn + ds + di + dw + dirq + dsi + dst
                         if (tot > 0) {
                             busy = tot - di - dw
-                            printf "\"cpu_busy_pct\":%.2f,\"cpu_user_pct\":%.2f,\"cpu_sys_pct\":%.2f,\"cpu_idle_pct\":%.2f,\"cpu_iowait_pct\":%.2f %d",
+                            printf "\"cpu_busy_pct\":%.2f,\"cpu_user_pct\":%.2f,\"cpu_sys_pct\":%.2f,\"cpu_idle_pct\":%.2f,\"cpu_iowait_pct\":%.2f %d\n",
                                 (busy*100.0)/tot, ((du+dn)*100.0)/tot, ((ds+dirq+dsi)*100.0)/tot, (di*100.0)/tot, (dw*100.0)/tot, tot
                         } else {
                             print "\"cpu_busy_pct\":null,\"cpu_user_pct\":null,\"cpu_sys_pct\":null,\"cpu_idle_pct\":null,\"cpu_iowait_pct\":null 0"
                         }
                     }
-                ')
+                ') || true
 
                 local cores_json="[]"
                 if [[ -n "$prev_cores_str" && -n "$curr_cores_str" ]]; then
