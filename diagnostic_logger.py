@@ -14,6 +14,10 @@ Features:
 import os
 import json
 import threading
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 from urllib.parse import urlparse, parse_qs
@@ -77,6 +81,10 @@ class DiagnosticLogger:
             return "/app/logs/diagnostics.jsonl"
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "diagnostics.jsonl")
 
+    def get_host_log_path(self) -> str:
+        """Determines the sibling host_metrics.jsonl path in the same logs directory."""
+        return os.path.join(os.path.dirname(self.get_log_path()), "host_metrics.jsonl")
+
     def activate_job(self, job_id: str, url: Optional[str] = None) -> None:
         """
         Atomically replaces the active diagnostic job ID and clears previous logs.
@@ -98,6 +106,21 @@ class DiagnosticLogger:
                     pass
             except Exception as e:
                 print(f"[DIAGNOSTICS] Warning: Failed to reset diagnostic log at {log_path}: {e}")
+
+            host_log_path = self.get_host_log_path()
+            try:
+                if os.path.exists(host_log_path):
+                    with open(host_log_path, "r+", encoding="utf-8") as hf:
+                        if fcntl is not None:
+                            fcntl.flock(hf.fileno(), fcntl.LOCK_EX)
+                        try:
+                            hf.truncate(0)
+                            hf.flush()
+                        finally:
+                            if fcntl is not None:
+                                fcntl.flock(hf.fileno(), fcntl.LOCK_UN)
+            except Exception as e:
+                print(f"[DIAGNOSTICS] Warning: Failed to reset host metrics log at {host_log_path}: {e}")
 
         # Record submission event after activating its job ID
         self.log_event(

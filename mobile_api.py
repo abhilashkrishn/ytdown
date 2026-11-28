@@ -240,7 +240,11 @@ async def _execute_mobile_job(
                 "job_ready",
                 job_id=job_id,
                 file_id=file_uuid,
-                details={"title": final_title, "file_size": actual_size}
+                details={
+                    "title": final_title,
+                    "file_size": actual_size,
+                    "storage_type": result.get("storage_type", "unknown")
+                }
             )
             diagnostic_timing.tracker.record_ready(
                 job_id=job_id,
@@ -345,7 +349,9 @@ async def submit_job(payload: SubmitRequest):
 async def get_job_status(job_id: str):
     """Returns persisted job state and real-time live progress."""
     t0 = time.perf_counter()
+    t_db_get = time.perf_counter()
     job = job_manager.get_job(job_id)
+    db_lookup_ms = round((time.perf_counter() - t_db_get) * 1000.0, 2)
     if not job:
         diagnostic_logger.log_event("api_status_request", job_id=job_id, duration_ms=(time.perf_counter() - t0) * 1000.0, level="WARN", details={"status": "not_found"})
         raise HTTPException(status_code=404, detail="Job not found")
@@ -452,7 +458,9 @@ async def download_mobile_job(request: Request, job_id: str):
     - Preserves X-Accel, Range handling, and completion accounting.
     """
     t0 = time.perf_counter()
+    t_db_get = time.perf_counter()
     job = job_manager.get_job(job_id)
+    db_lookup_ms = round((time.perf_counter() - t_db_get) * 1000.0, 2)
     if not job:
         diagnostic_logger.log_event("api_download_rejected", job_id=job_id, duration_ms=(time.perf_counter() - t0) * 1000.0, level="WARN", details={"reason": "job_not_found"})
         raise HTTPException(status_code=404, detail="Job not found")
@@ -476,7 +484,9 @@ async def download_mobile_job(request: Request, job_id: str):
         diagnostic_logger.log_event("api_download_rejected", job_id=job_id, duration_ms=(time.perf_counter() - t0) * 1000.0, level="WARN", details={"reason": "no_file_id"})
         raise HTTPException(status_code=404, detail="Asset not found for this job.")
 
+    t_lock = time.perf_counter()
     async with main.state_lock:
+        state_lock_wait_ms = round((time.perf_counter() - t_lock) * 1000.0, 2)
         rec = main.active_file_map.get(file_id)
         now = time.time()
         if not rec or now >= rec.get("expires", 0) or not rec.get("filepath") or not os.path.exists(rec["filepath"]):
@@ -488,11 +498,24 @@ async def download_mobile_job(request: Request, job_id: str):
             diagnostic_logger.log_event("api_download_rejected", job_id=job_id, file_id=file_id, duration_ms=(time.perf_counter() - t0) * 1000.0, level="WARN", details={"reason": "asset_expired_or_missing_on_disk"})
             raise HTTPException(status_code=404, detail="Asset expired, invalid, or already downloaded.")
 
+    t_db_upd = time.perf_counter()
     job_manager.update_job(job_id, status="delivering")
+    db_update_ms = round((time.perf_counter() - t_db_upd) * 1000.0, 2)
 
     delivery_mode = "nginx" if main.USE_X_ACCEL_REDIRECT else "python"
     diagnostic_timing.tracker.record_download_request(job_id, delivery_mode=delivery_mode)
-    diagnostic_logger.log_event("api_download_accepted", job_id=job_id, file_id=file_id, duration_ms=(time.perf_counter() - t0) * 1000.0, details={"delivery_mode": delivery_mode})
+    diagnostic_logger.log_event(
+        "api_download_accepted",
+        job_id=job_id,
+        file_id=file_id,
+        duration_ms=(time.perf_counter() - t0) * 1000.0,
+        details={
+            "delivery_mode": delivery_mode,
+            "db_lookup_ms": db_lookup_ms,
+            "db_update_ms": db_update_ms,
+            "state_lock_wait_ms": state_lock_wait_ms
+        }
+    )
 
     title = job.get("title") or "StreamVault_Download"
     return await main.deliver_file_response(request, file_id, title, job_id=job_id)
