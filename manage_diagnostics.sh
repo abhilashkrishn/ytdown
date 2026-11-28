@@ -7,6 +7,7 @@ LOG_DIR="$PROJECT_DIR/logs"
 LOG_FILE="$LOG_DIR/diagnostics.jsonl"
 HOST_LOG_FILE="$LOG_DIR/host_metrics.jsonl"
 SIGNAL_FILE="$LOG_DIR/.host_sampling_active"
+SOCKET_PATH="$PROJECT_DIR/run/streamvault_logs.sock"
 HOST_METRICS_SCRIPT="$PROJECT_DIR/collect_host_metrics.sh"
 KEY="DIAGNOSTICS_ENABLED"
 
@@ -68,7 +69,20 @@ set_flag() {
 }
 
 restart_service() {
-    docker compose up -d --no-deps --force-recreate streamvault
+    docker compose up -d --no-deps --force-recreate streamvault || return 1
+    local waited=0
+    while [[ ! -S "$SOCKET_PATH" && "$waited" -lt 150 ]]; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    if [[ ! -S "$SOCKET_PATH" ]]; then
+        echo "ERROR: Timed out waiting for Unix socket $SOCKET_PATH after container recreation."
+        return 1
+    fi
+    if ! sudo systemctl reload nginx; then
+        echo "ERROR: Failed to reload host Nginx (sudo systemctl reload nginx)."
+        return 1
+    fi
 }
 
 show_status() {
