@@ -713,6 +713,16 @@ start_packet_capture() {
     rm -f "$PCAP_PID_FILE"
     mkdir -p "$LOG_DIR"
 
+    local old_pcap rm_err
+    for old_pcap in "$LOG_DIR"/capture_*.pcap; do
+        if [[ -e "$old_pcap" || -L "$old_pcap" ]]; then
+            if ! rm_err=$(rm -- "$old_pcap" 2>&1); then
+                echo "ERROR: Failed to delete previous capture '$old_pcap': ${rm_err:-unknown error}" >&2
+                return 1
+            fi
+        fi
+    done
+
     local ts_tag job_tag pcap_file
     ts_tag=$(date -u +"%Y%m%dT%H%M%SZ" 2>/dev/null || echo "$$")
     job_tag=$(tr -cd 'A-Za-z0-9_-' < "$SIGNAL_FILE" 2>/dev/null | head -c 24 || true)
