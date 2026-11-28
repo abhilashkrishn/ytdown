@@ -67,6 +67,7 @@ class DiagnosticLogger:
         self._lock = threading.Lock()
         self._active_job_id: Optional[str] = None
         self._active_file_id: Optional[str] = None
+        self._tracked_jobs: set[str] = set()
 
     def is_enabled(self) -> bool:
         """Returns True only when DIAGNOSTICS_ENABLED is explicitly enabled."""
@@ -85,10 +86,34 @@ class DiagnosticLogger:
         """Determines the sibling host_metrics.jsonl path in the same logs directory."""
         return os.path.join(os.path.dirname(self.get_log_path()), "host_metrics.jsonl")
 
+    def get_sampling_signal_path(self) -> str:
+        """Determines the shared host-sampling trigger file inside the logs directory."""
+        return os.path.join(os.path.dirname(self.get_log_path()), ".host_sampling_active")
+
+    def _write_sampling_signal(self, active: bool) -> None:
+        """Creates or removes the host-sampling signal file (caller must hold self._lock)."""
+        signal_path = self.get_sampling_signal_path()
+        try:
+            if active:
+                log_dir = os.path.dirname(signal_path)
+                if log_dir:
+                    os.makedirs(log_dir, exist_ok=True)
+                with open(signal_path, "w", encoding="utf-8") as sf:
+                    sf.write(f"{self._active_job_id or 'active'}\n")
+                try:
+                    os.chmod(signal_path, 0o644)
+                except OSError:
+                    pass
+            else:
+                if os.path.exists(signal_path):
+                    os.remove(signal_path)
+        except Exception as e:
+            print(f"[DIAGNOSTICS] Warning: Failed to update sampling signal at {signal_path}: {e}")
+
     def activate_job(self, job_id: str, url: Optional[str] = None) -> None:
         """
         Atomically replaces the active diagnostic job ID and clears previous logs.
-        Records the new submission event right after activating the job.
+        Signals the host metrics watcher to start sampling if not already running.
         """
         if not self.is_enabled():
             return
@@ -96,6 +121,7 @@ class DiagnosticLogger:
         with self._lock:
             self._active_job_id = job_id
             self._active_file_id = None
+            self._tracked_jobs.add(job_id)
 
             log_path = self.get_log_path()
             try:
@@ -122,12 +148,45 @@ class DiagnosticLogger:
             except Exception as e:
                 print(f"[DIAGNOSTICS] Warning: Failed to reset host metrics log at {host_log_path}: {e}")
 
+            self._write_sampling_signal(True)
+
         # Record submission event after activating its job ID
         self.log_event(
             event="job_activated",
             job_id=job_id,
             details={"url": sanitize_url_for_logging(url)} if url else {}
         )
+
+    def deactivate_job(self, job_id: Optional[str] = None) -> None:
+        """
+        Marks a job as finished (or paused at READY awaiting download) for host-sampling purposes.
+        Removes the host-sampling signal only when no active tracked jobs remain.
+        """
+        if not job_id:
+            return
+        with self._lock:
+            self._tracked_jobs.discard(job_id)
+            if len(self._tracked_jobs) == 0:
+                self._write_sampling_signal(False)
+
+    def resume_job_sampling(self, job_id: Optional[str] = None) -> None:
+        """
+        Resumes host sampling when a READY job is requested for delivery,
+        without resetting diagnostics.jsonl or host_metrics.jsonl.
+        """
+        if not job_id or not self.is_enabled():
+            return
+        with self._lock:
+            self._tracked_jobs.add(job_id)
+            self._write_sampling_signal(True)
+
+    def reset_session(self) -> None:
+        """Clears all active diagnostic tracking and removes any stale sampling signal."""
+        with self._lock:
+            self._active_job_id = None
+            self._active_file_id = None
+            self._tracked_jobs.clear()
+            self._write_sampling_signal(False)
 
     def associate_file_id(self, job_id: str, file_id: str) -> None:
         """Associates file_id with the active job if job_id matches active job."""
@@ -235,6 +294,15 @@ def is_enabled() -> bool:
 
 def activate_job(job_id: str, url: Optional[str] = None) -> None:
     logger.activate_job(job_id, url)
+
+def deactivate_job(job_id: Optional[str] = None) -> None:
+    logger.deactivate_job(job_id)
+
+def resume_job_sampling(job_id: Optional[str] = None) -> None:
+    logger.resume_job_sampling(job_id)
+
+def reset_session() -> None:
+    logger.reset_session()
 
 def associate_file_id(job_id: str, file_id: str) -> None:
     logger.associate_file_id(job_id, file_id)

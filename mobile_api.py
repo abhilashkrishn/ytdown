@@ -158,6 +158,7 @@ async def _execute_mobile_job(
         diagnostic_timing.tracker.record_worker_start(job_id)
         if cancel_event.is_set():
             job_manager.update_job(job_id, status="cancelled")
+            diagnostic_logger.deactivate_job(job_id)
             return
 
         # Transition lifecycle state to downloading
@@ -252,6 +253,8 @@ async def _execute_mobile_job(
                 file_size=actual_size,
                 title=final_title or (job_manager.get_job(job_id) or {}).get("title")
             )
+            # Pause host sampling while READY until Android actually requests delivery
+            diagnostic_logger.deactivate_job(job_id)
         elif res_status == "cancelled":
             job_manager.update_job(
                 job_id=job_id,
@@ -259,6 +262,7 @@ async def _execute_mobile_job(
                 error_message="Download Cancelled."
             )
             diagnostic_logger.log_event("job_cancelled", job_id=job_id, file_id=file_uuid)
+            diagnostic_logger.deactivate_job(job_id)
         else:
             err_msg = result.get("error", "Download failed.")
             error_code = result.get("error_code")
@@ -269,11 +273,13 @@ async def _execute_mobile_job(
                 error_code=error_code
             )
             diagnostic_logger.log_event("job_failed", job_id=job_id, file_id=file_uuid, level="ERROR", error=err_msg, details={"error_code": error_code})
+            diagnostic_logger.deactivate_job(job_id)
 
     except asyncio.CancelledError:
         cancel_event.set()
         job_manager.update_job(job_id, status="cancelled")
         diagnostic_logger.log_event("job_cancelled", job_id=job_id, file_id=file_uuid)
+        diagnostic_logger.deactivate_job(job_id)
         raise
     except Exception as e:
         print(f"Unexpected error in mobile job {job_id}: {main.clean_terminal_ansi(str(e))}")
@@ -283,6 +289,7 @@ async def _execute_mobile_job(
             error_message="Download failed due to an internal error."
         )
         diagnostic_logger.log_event("worker_exception", job_id=job_id, file_id=file_uuid, level="ERROR", error=str(e), traceback_str=traceback.format_exc())
+        diagnostic_logger.deactivate_job(job_id)
     finally:
         _active_mobile_jobs.pop(job_id, None)
         # Concurrency slot freed; schedule next queued job
@@ -438,6 +445,7 @@ async def cancel_mobile_job(job_id: str):
             task.cancel()
 
     job_manager.update_job(job_id, status="cancelled")
+    diagnostic_logger.deactivate_job(job_id)
 
     # Trigger queue processor to immediately schedule the next queued job
     schedule_mobile_queue()
@@ -518,6 +526,7 @@ async def download_mobile_job(request: Request, job_id: str):
     )
 
     title = job.get("title") or "StreamVault_Download"
+    diagnostic_logger.resume_job_sampling(job_id)
     return await main.deliver_file_response(request, file_id, title, job_id=job_id)
 
 

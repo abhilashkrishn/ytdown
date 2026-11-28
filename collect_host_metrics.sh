@@ -8,6 +8,8 @@ PROJECT_DIR="$SCRIPT_DIR"
 LOG_DIR="$PROJECT_DIR/logs"
 HOST_LOG_FILE="$LOG_DIR/host_metrics.jsonl"
 SAMPLER_PID_FILE="$LOG_DIR/host_metrics.pid"
+WATCHER_PID_FILE="$LOG_DIR/host_metrics_watcher.pid"
+SIGNAL_FILE="$LOG_DIR/.host_sampling_active"
 
 cd "$PROJECT_DIR"
 
@@ -602,6 +604,9 @@ get_sampler_pid() {
 }
 
 start_host_sampler() {
+    local no_truncate=0
+    [[ "${1:-}" == "--no-truncate" ]] && no_truncate=1
+
     local existing_pid
     if existing_pid=$(get_sampler_pid); then
         echo "Host metrics sampler is already running (PID $existing_pid)."
@@ -612,7 +617,9 @@ start_host_sampler() {
     mkdir -p "$LOG_DIR"
     touch "$HOST_LOG_FILE"
     chmod 600 "$HOST_LOG_FILE"
-    : > "$HOST_LOG_FILE"
+    if [[ "$no_truncate" -eq 0 ]]; then
+        : > "$HOST_LOG_FILE"
+    fi
 
     nohup bash "$SCRIPT_PATH" --run-sampler >/dev/null 2>&1 < /dev/null &
     local new_pid=$!
@@ -664,8 +671,112 @@ status_host_sampler() {
     fi
 }
 
+is_watcher_pid_valid() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -r "/proc/$pid/cmdline" ]]; then
+        local cmdline
+        cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+        [[ "$cmdline" == *"$SCRIPT_NAME"* && "$cmdline" == *"--run-watcher"* ]] && return 0
+    fi
+    return 1
+}
+
+get_watcher_pid() {
+    [[ -r "$WATCHER_PID_FILE" ]] || return 1
+    local pid
+    pid=$(cat "$WATCHER_PID_FILE" 2>/dev/null | tr -d '[:space:]' || true)
+    if is_watcher_pid_valid "$pid"; then
+        echo "$pid"
+        return 0
+    fi
+    return 1
+}
+
+run_host_watcher() {
+    local running=1
+    trap 'running=0' TERM INT HUP
+
+    while [[ "$running" -eq 1 ]]; do
+        if [[ -f "$SIGNAL_FILE" ]]; then
+            if ! get_sampler_pid >/dev/null 2>&1; then
+                start_host_sampler --no-truncate >/dev/null 2>&1 || true
+            fi
+        else
+            if get_sampler_pid >/dev/null 2>&1; then
+                stop_host_sampler >/dev/null 2>&1 || true
+            fi
+        fi
+        sleep 0.25 || break
+    done
+
+    stop_host_sampler >/dev/null 2>&1 || true
+    rm -f "$WATCHER_PID_FILE"
+}
+
+start_host_watcher() {
+    local existing_pid
+    if existing_pid=$(get_watcher_pid); then
+        echo "Host metrics watcher is already running (PID $existing_pid)."
+        return 0
+    fi
+
+    rm -f "$WATCHER_PID_FILE"
+    mkdir -p "$LOG_DIR"
+
+    nohup bash "$SCRIPT_PATH" --run-watcher >/dev/null 2>&1 < /dev/null &
+    local new_pid=$!
+    echo "$new_pid" > "$WATCHER_PID_FILE"
+    chmod 600 "$WATCHER_PID_FILE"
+
+    sleep 0.2
+    if is_watcher_pid_valid "$new_pid"; then
+        echo "Host metrics watcher started (PID $new_pid)."
+    else
+        rm -f "$WATCHER_PID_FILE"
+        echo "ERROR: Host metrics watcher failed to start."
+        return 1
+    fi
+}
+
+stop_host_watcher() {
+    if [[ -f "$WATCHER_PID_FILE" ]]; then
+        local pid
+        pid=$(cat "$WATCHER_PID_FILE" 2>/dev/null | tr -d '[:space:]' || true)
+        if is_watcher_pid_valid "$pid"; then
+            kill -TERM "$pid" 2>/dev/null || true
+            local waited=0
+            while kill -0 "$pid" 2>/dev/null && [[ "$waited" -lt 20 ]]; do
+                sleep 0.1
+                waited=$((waited + 1))
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                echo "WARNING: Host metrics watcher (PID $pid) did not exit after SIGTERM."
+                return 1
+            fi
+            echo "Host metrics watcher stopped (PID $pid)."
+        else
+            echo "Removed stale watcher PID file ($WATCHER_PID_FILE)."
+        fi
+        rm -f "$WATCHER_PID_FILE"
+    else
+        echo "Host metrics watcher is not running (no PID file)."
+    fi
+    stop_host_sampler
+}
+
+status_host_watcher() {
+    local pid
+    if pid=$(get_watcher_pid); then
+        echo "Host metrics watcher: RUNNING (PID $pid)"
+    else
+        echo "Host metrics watcher: STOPPED"
+    fi
+}
+
 usage() {
-    echo "Usage: $SCRIPT_NAME {start|stop|status}"
+    echo "Usage: $SCRIPT_NAME {start|stop|status|watch-start|watch-stop|watch-status}"
 }
 
 case "${1:-}" in
@@ -678,8 +789,20 @@ case "${1:-}" in
     status)
         status_host_sampler
         ;;
+    watch-start)
+        start_host_watcher
+        ;;
+    watch-stop)
+        stop_host_watcher
+        ;;
+    watch-status)
+        status_host_watcher
+        ;;
     --run-sampler)
         run_host_sampler
+        ;;
+    --run-watcher)
+        run_host_watcher
         ;;
     *)
         usage

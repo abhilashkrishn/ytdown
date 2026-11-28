@@ -767,6 +767,8 @@ def cleanup_file(filepath: str, trigger: typing.Optional[str] = None, job_id: ty
             },
             error=err_str
         )
+    if job_id:
+        diagnostic_logger.deactivate_job(job_id)
 
 def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/*?:"<>|]', "", name)
@@ -1278,6 +1280,7 @@ class NginxLogDatagramProtocol(asyncio.DatagramProtocol):
                     except Exception as jm_err:
                         print(f"[NGINX_LOG] Warning: Failed to update job {jid} to completed: {jm_err}")
                     diagnostic_timing.tracker.record_delivery_end(jid, bytes_delivered=file_size)
+                    diagnostic_logger.deactivate_job(jid)
 
                 if diagnostic_logger.is_enabled():
                     first_req_mono = rec.get("delivery_first_req_mono")
@@ -1430,6 +1433,7 @@ def remove_path_force(target_path: str):
 async def lifespan(app: FastAPI):
     # 1. Reset in-memory download registrations and pending request state during startup
     # Do not preserve or recover downloads from previous runs
+    diagnostic_logger.reset_session()
     async with state_lock:
         active_file_map.clear()
         active_downloads.clear()
@@ -1504,6 +1508,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        diagnostic_logger.reset_session()
         # Shutdown Nginx access-log listener and remove socket file
         if nginx_sock_transport:
             nginx_sock_transport.close()
@@ -2466,6 +2471,8 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
                         except Exception as jm_err:
                             print(f"Warning: Failed to update job {jid} to completed: {jm_err}")
                         diagnostic_timing.tracker.record_delivery_end(jid, bytes_delivered=file_size)
+                        if remaining_streams == 0:
+                            diagnostic_logger.deactivate_job(jid)
 
                 # Immediate cleanup only when fully covered and no other streams are active
                 if fully_covered and remaining_streams == 0:
