@@ -40,6 +40,14 @@ read_sampler_status() {
     fi
 }
 
+read_pcap_status() {
+    if [[ -f "$HOST_METRICS_SCRIPT" ]]; then
+        bash "$HOST_METRICS_SCRIPT" pcap-status 2>/dev/null || echo "Packet capture:       UNKNOWN"
+    else
+        echo "Packet capture:       NOT FOUND ($HOST_METRICS_SCRIPT)"
+    fi
+}
+
 set_flag() {
     local value="$1"
     local temp
@@ -92,6 +100,7 @@ show_status() {
     echo "Application diagnostics: $(read_status)"
     echo "$(read_watcher_status)"
     echo "$(read_sampler_status)"
+    echo "$(read_pcap_status)"
     echo
 }
 

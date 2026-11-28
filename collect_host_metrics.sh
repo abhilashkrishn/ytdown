@@ -9,7 +9,11 @@ LOG_DIR="$PROJECT_DIR/logs"
 HOST_LOG_FILE="$LOG_DIR/host_metrics.jsonl"
 SAMPLER_PID_FILE="$LOG_DIR/host_metrics.pid"
 WATCHER_PID_FILE="$LOG_DIR/host_metrics_watcher.pid"
+PCAP_PID_FILE="$LOG_DIR/tcpdump_capture.pid"
 SIGNAL_FILE="$LOG_DIR/.host_sampling_active"
+PCAP_IFACE="enp0s6"
+PCAP_SNAPLEN=128
+PCAP_FILTER="tcp port 443"
 
 cd "$PROJECT_DIR"
 
@@ -671,6 +675,100 @@ status_host_sampler() {
     fi
 }
 
+is_pcap_pid_valid() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -r "/proc/$pid/cmdline" ]]; then
+        local cmdline
+        cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+        [[ "$cmdline" == *"tcpdump"* && "$cmdline" == *"$LOG_DIR/capture_"* ]] && return 0
+    fi
+    return 1
+}
+
+get_pcap_pid() {
+    [[ -r "$PCAP_PID_FILE" ]] || return 1
+    local pid
+    pid=$(cat "$PCAP_PID_FILE" 2>/dev/null | tr -d '[:space:]' || true)
+    if is_pcap_pid_valid "$pid"; then
+        echo "$pid"
+        return 0
+    fi
+    return 1
+}
+
+start_packet_capture() {
+    local existing_pid
+    if existing_pid=$(get_pcap_pid); then
+        echo "Packet capture is already running (PID $existing_pid)."
+        return 0
+    fi
+
+    if ! command -v tcpdump >/dev/null 2>&1; then
+        echo "WARNING: tcpdump not found; skipping packet capture." >&2
+        return 1
+    fi
+
+    rm -f "$PCAP_PID_FILE"
+    mkdir -p "$LOG_DIR"
+
+    local ts_tag job_tag pcap_file
+    ts_tag=$(date -u +"%Y%m%dT%H%M%SZ" 2>/dev/null || echo "$$")
+    job_tag=$(tr -cd 'A-Za-z0-9_-' < "$SIGNAL_FILE" 2>/dev/null | head -c 24 || true)
+    pcap_file="$LOG_DIR/capture_${ts_tag}${job_tag:+_${job_tag}}.pcap"
+    if [[ -e "$pcap_file" ]]; then
+        pcap_file="$LOG_DIR/capture_${ts_tag}${job_tag:+_${job_tag}}_$$_${RANDOM}.pcap"
+    fi
+
+    nohup tcpdump -i "$PCAP_IFACE" -p -s "$PCAP_SNAPLEN" -n -U -w "$pcap_file" $PCAP_FILTER >/dev/null 2>&1 < /dev/null &
+    local new_pid=$!
+    echo "$new_pid" > "$PCAP_PID_FILE"
+    chmod 600 "$PCAP_PID_FILE"
+
+    sleep 0.2
+    if is_pcap_pid_valid "$new_pid"; then
+        echo "Packet capture started (PID $new_pid) -> $pcap_file"
+        return 0
+    else
+        rm -f "$PCAP_PID_FILE"
+        echo "WARNING: tcpdump failed to start on $PCAP_IFACE (check permissions/interface)." >&2
+        return 1
+    fi
+}
+
+stop_packet_capture() {
+    if [[ ! -f "$PCAP_PID_FILE" ]]; then
+        return 0
+    fi
+
+    local pid
+    pid=$(cat "$PCAP_PID_FILE" 2>/dev/null | tr -d '[:space:]' || true)
+    if is_pcap_pid_valid "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        local waited=0
+        while kill -0 "$pid" 2>/dev/null && [[ "$waited" -lt 20 ]]; do
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "WARNING: Packet capture (PID $pid) did not exit after SIGTERM." >&2
+            return 1
+        fi
+        echo "Packet capture stopped (PID $pid)."
+    fi
+    rm -f "$PCAP_PID_FILE"
+}
+
+status_packet_capture() {
+    local pid
+    if pid=$(get_pcap_pid); then
+        echo "Packet capture:       RUNNING (PID $pid, iface $PCAP_IFACE)"
+    else
+        echo "Packet capture:       STOPPED"
+    fi
+}
+
 is_watcher_pid_valid() {
     local pid="$1"
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
@@ -696,6 +794,7 @@ get_watcher_pid() {
 
 run_host_watcher() {
     local running=1
+    local pcap_attempted=0
     trap 'running=0' TERM INT HUP
 
     while [[ "$running" -eq 1 ]]; do
@@ -703,15 +802,24 @@ run_host_watcher() {
             if ! get_sampler_pid >/dev/null 2>&1; then
                 start_host_sampler --no-truncate >/dev/null 2>&1 || true
             fi
+            if [[ "$pcap_attempted" -eq 0 ]] && ! get_pcap_pid >/dev/null 2>&1; then
+                pcap_attempted=1
+                start_packet_capture >/dev/null 2>&1 || true
+            fi
         else
+            pcap_attempted=0
             if get_sampler_pid >/dev/null 2>&1; then
                 stop_host_sampler >/dev/null 2>&1 || true
+            fi
+            if get_pcap_pid >/dev/null 2>&1; then
+                stop_packet_capture >/dev/null 2>&1 || true
             fi
         fi
         sleep 0.25 || break
     done
 
     stop_host_sampler >/dev/null 2>&1 || true
+    stop_packet_capture >/dev/null 2>&1 || true
     rm -f "$WATCHER_PID_FILE"
 }
 
@@ -764,6 +872,7 @@ stop_host_watcher() {
         echo "Host metrics watcher is not running (no PID file)."
     fi
     stop_host_sampler
+    stop_packet_capture || true
 }
 
 status_host_watcher() {
@@ -776,7 +885,7 @@ status_host_watcher() {
 }
 
 usage() {
-    echo "Usage: $SCRIPT_NAME {start|stop|status|watch-start|watch-stop|watch-status}"
+    echo "Usage: $SCRIPT_NAME {start|stop|status|pcap-status|watch-start|watch-stop|watch-status}"
 }
 
 case "${1:-}" in
@@ -788,6 +897,9 @@ case "${1:-}" in
         ;;
     status)
         status_host_sampler
+        ;;
+    pcap-status)
+        status_packet_capture
         ;;
     watch-start)
         start_host_watcher
