@@ -292,6 +292,9 @@ logger = DiagnosticLogger()
 def is_enabled() -> bool:
     return logger.is_enabled()
 
+def get_log_path() -> str:
+    return logger.get_log_path()
+
 def activate_job(job_id: str, url: Optional[str] = None) -> None:
     logger.activate_job(job_id, url)
 
