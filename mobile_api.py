@@ -411,6 +411,18 @@ async def get_job_status(job_id: str):
             job["total_bytes"] = int(actual_size)
             job_manager.update_job(job_id, total_bytes=int(actual_size))
 
+        # Start client-delivery capture before returning 'ready' so TCP SYN/SYN-ACK is captured
+        if diagnostic_logger.is_enabled() and diagnostic_logger.is_active_job(job_id):
+            diagnostic_logger.resume_job_sampling(job_id)
+            log_dir = os.path.dirname(diagnostic_logger.get_log_path())
+            watcher_pid_file = os.path.join(log_dir, "host_metrics_watcher.pid")
+            pcap_pid_file = os.path.join(log_dir, "tcpdump_capture.pid")
+            if os.path.exists(watcher_pid_file) and not os.path.exists(pcap_pid_file):
+                for _ in range(10):
+                    if os.path.exists(pcap_pid_file):
+                        break
+                    await asyncio.sleep(0.05)
+
     diagnostic_logger.log_event("api_status_request", job_id=job_id, file_id=job.get("file_id"), duration_ms=(time.perf_counter() - t0) * 1000.0, details={"status": job.get("status"), "total_bytes": job.get("total_bytes")})
     return job
 
@@ -497,7 +509,7 @@ async def download_mobile_job(request: Request, job_id: str):
         state_lock_wait_ms = round((time.perf_counter() - t_lock) * 1000.0, 2)
         rec = main.active_file_map.get(file_id)
         now = time.time()
-        if not rec or now >= rec.get("expires", 0) or not rec.get("filepath") or not os.path.exists(rec["filepath"]):
+        if not rec or now >= rec.get("expires", 0) or not rec.get("filepath"):
             if rec:
                 main.active_file_map.pop(file_id, None)
                 if rec.get("filepath"):
@@ -506,9 +518,22 @@ async def download_mobile_job(request: Request, job_id: str):
             diagnostic_logger.log_event("api_download_rejected", job_id=job_id, file_id=file_id, duration_ms=(time.perf_counter() - t0) * 1000.0, level="WARN", details={"reason": "asset_expired_or_missing_on_disk"})
             raise HTTPException(status_code=404, detail="Asset expired, invalid, or already downloaded.")
 
-    t_db_upd = time.perf_counter()
-    job_manager.update_job(job_id, status="delivering")
-    db_update_ms = round((time.perf_counter() - t_db_upd) * 1000.0, 2)
+        should_mark_delivering = (status != "delivering" and not rec.get("delivering_marked"))
+        if should_mark_delivering:
+            rec["delivering_marked"] = True
+
+    db_update_ms = 0.0
+    if should_mark_delivering:
+        t_db_upd = time.perf_counter()
+        try:
+            job_manager.update_job(job_id, status="delivering")
+        except Exception:
+            async with main.state_lock:
+                curr_rec = main.active_file_map.get(file_id)
+                if curr_rec is rec:
+                    curr_rec["delivering_marked"] = False
+            raise
+        db_update_ms = round((time.perf_counter() - t_db_upd) * 1000.0, 2)
 
     delivery_mode = "nginx" if main.USE_X_ACCEL_REDIRECT else "python"
     diagnostic_timing.tracker.record_download_request(job_id, delivery_mode=delivery_mode)

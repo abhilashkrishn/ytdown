@@ -204,39 +204,59 @@ os.makedirs(RUN_DIR, exist_ok=True)
 # Concurrency synchronization primitives (single-process asyncio event loop)
 state_lock = asyncio.Lock()
 extraction_semaphore = asyncio.Semaphore(MAX_CONCURRENT_EXTRACTIONS)
+pending_completion_retries: typing.Dict[str, int] = {}
 
 
 ### --- SECTION 4: STORAGE TIERING & NGINX TIMEOUT HANDLING --- ###
-async def migrate_tmpfs_to_disk(file_id: str, rec: dict) -> bool:
+async def migrate_tmpfs_to_disk(file_id: str, rec: typing.Optional[dict] = None) -> bool:
     """
-    Migrates a file from tmpfs (TMPFS_DOWNLOAD_DIR) to persistent storage (TEMP_DOWNLOAD_DIR).
+    Migrates a file from tmpfs (TMPFS_DOWNLOAD_DIR) to persistent storage (TEMP_DOWNLOAD_DIR)
+    without holding state_lock during the blocking file-move operation.
     Requirements:
     - Never migrate while another legitimate delivery is active.
-    - Update active_file_map path and storage_type consistently after migration.
+    - Prevent duplicate concurrent migrations via is_migrating + migration_event.
+    - Update active_file_map path and storage_type atomically after migration.
     """
-    if rec.get("storage_type") != "tmpfs":
-        return False
+    mig_event = None
+    target_rec = None
+    src_path = None
+    dest_path = None
 
-    if len(rec.get("pending_requests", set())) > 0 or rec.get("active_streams", 0) > 0:
-        return False
+    async with state_lock:
+        current_rec = active_file_map.get(file_id)
+        if rec is not None and current_rec is not None and current_rec is not rec:
+            return False
+        target_rec = current_rec if current_rec is not None else rec
+        if not target_rec:
+            return False
 
-    if rec.get("is_migrating"):
-        return False
-    rec["is_migrating"] = True
+        if target_rec.get("storage_type") != "tmpfs":
+            return False
 
-    src_path = rec.get("filepath")
-    if not src_path or not os.path.exists(src_path):
-        rec["is_migrating"] = False
-        return False
+        if len(target_rec.get("pending_requests", set())) > 0 or target_rec.get("active_streams", 0) > 0:
+            return False
 
-    filename = os.path.basename(src_path)
-    dest_path = os.path.join(TEMP_DOWNLOAD_DIR, filename)
+        if target_rec.get("is_migrating"):
+            return False
 
-    if os.path.abspath(src_path) == os.path.abspath(dest_path):
-        rec["storage_type"] = "disk"
-        rec["is_migrating"] = False
-        return False
+        src_path = target_rec.get("filepath")
+        if not src_path or not os.path.exists(src_path):
+            return False
 
+        filename = os.path.basename(src_path)
+        dest_path = os.path.join(TEMP_DOWNLOAD_DIR, filename)
+
+        if os.path.abspath(src_path) == os.path.abspath(dest_path):
+            target_rec["storage_type"] = "disk"
+            return False
+
+        mig_event = asyncio.Event()
+        target_rec["is_migrating"] = True
+        target_rec["migration_event"] = mig_event
+
+    move_succeeded = False
+    moved_job_id = None
+    moved_size = 0
     try:
         loop = asyncio.get_running_loop()
 
@@ -252,20 +272,25 @@ async def migrate_tmpfs_to_disk(file_id: str, rec: dict) -> bool:
         await loop.run_in_executor(None, _move)
         move_ms = (time.perf_counter() - t_move_start) * 1000.0
 
-        rec["filepath"] = dest_path
-        rec["storage_type"] = "disk"
+        async with state_lock:
+            target_rec["filepath"] = dest_path
+            target_rec["storage_type"] = "disk"
+            moved_job_id = target_rec.get("job_id")
+            moved_size = target_rec.get("size", 0)
+            move_succeeded = True
+
         print(f"[STORAGE_TIER] Migrated {file_id} from tmpfs to disk: {dest_path}")
         if diagnostic_logger.is_enabled():
             diagnostic_logger.log_event(
                 "storage_tier_migrated",
-                job_id=rec.get("job_id"),
+                job_id=moved_job_id,
                 file_id=file_id,
                 duration_ms=move_ms,
                 details={
                     "from_storage": "tmpfs",
                     "to_storage": "disk",
                     "filepath": dest_path,
-                    "file_size": rec.get("size", 0)
+                    "file_size": moved_size
                 }
             )
         return True
@@ -273,7 +298,13 @@ async def migrate_tmpfs_to_disk(file_id: str, rec: dict) -> bool:
         print(f"[STORAGE_TIER] Warning: Failed to migrate {file_id} to disk: {e}")
         return False
     finally:
-        rec.pop("is_migrating", None)
+        async with state_lock:
+            target_rec.pop("is_migrating", None)
+            ev = target_rec.pop("migration_event", None)
+            if ev is not None:
+                ev.set()
+            elif mig_event is not None:
+                mig_event.set()
 
 
 async def expire_stale_nginx_request(file_id: str, request_id: str, trigger: str = "recovery"):
@@ -283,6 +314,8 @@ async def expire_stale_nginx_request(file_id: str, request_id: str, trigger: str
     Updates active_streams and pending_requests counters exactly once, and migrates
     from tmpfs to persistent storage once no legitimate delivery remains active.
     """
+    should_migrate = False
+    target_rec = None
     async with state_lock:
         rec = active_file_map.get(file_id)
         if not rec:
@@ -297,25 +330,29 @@ async def expire_stale_nginx_request(file_id: str, request_id: str, trigger: str
         rec["active_streams"] = max(0, rec.get("active_streams", 1) - 1)
         remaining_requests = len(pending_set)
         active_streams = rec.get("active_streams", 0)
+        rec_job_id = rec.get("job_id")
 
-        print(f"[NGINX_LOG] Stale request safely expired ({trigger}): file_id={file_id}, request_id={request_id} (remaining pending: {remaining_requests}, active_streams: {active_streams})")
-        if diagnostic_logger.is_enabled():
-            diagnostic_logger.log_event(
-                "nginx_request_timeout",
-                job_id=rec.get("job_id"),
-                file_id=file_id,
-                request_id=request_id,
-                details={
-                    "request_id": request_id,
-                    "trigger": trigger,
-                    "remaining_pending": remaining_requests,
-                    "active_streams": active_streams
-                }
-            )
+        if remaining_requests == 0 and active_streams == 0 and rec.get("storage_type") == "tmpfs":
+            should_migrate = True
+            target_rec = rec
 
-        if remaining_requests == 0 and active_streams == 0:
-            if rec.get("storage_type") == "tmpfs":
-                await migrate_tmpfs_to_disk(file_id, rec)
+    print(f"[NGINX_LOG] Stale request safely expired ({trigger}): file_id={file_id}, request_id={request_id} (remaining pending: {remaining_requests}, active_streams: {active_streams})")
+    if diagnostic_logger.is_enabled():
+        diagnostic_logger.log_event(
+            "nginx_request_timeout",
+            job_id=rec_job_id,
+            file_id=file_id,
+            request_id=request_id,
+            details={
+                "request_id": request_id,
+                "trigger": trigger,
+                "remaining_pending": remaining_requests,
+                "active_streams": active_streams
+            }
+        )
+
+    if should_migrate and target_rec is not None:
+        await migrate_tmpfs_to_disk(file_id, target_rec)
 
 
 ### --- SECTION 5: PERIODIC MAINTENANCE TASKS --- ###
@@ -323,6 +360,7 @@ async def run_maintenance_tasks():
     now = time.time()
     files_to_clean = []
     jobs_to_expire = []
+    migrations_to_run = []
 
     async with state_lock:
         expired_sessions = [sid for sid, exp in active_sessions.items() if now > exp]
@@ -363,11 +401,12 @@ async def run_maintenance_tasks():
             active_streams = rec.get("active_streams", 0)
             pending_requests = len(rec.get("pending_requests", set()))
 
-            # Tmpfs lifecycle management: if no delivery is active, migrate to persistent storage
-            # instead of retaining in tmpfs for 3600 seconds
-            if rec.get("storage_type") == "tmpfs" and active_streams == 0 and pending_requests == 0:
-                await migrate_tmpfs_to_disk(fid, rec)
-                fpath = rec.get("filepath")
+            if rec.get("is_migrating"):
+                continue
+
+            # Tmpfs lifecycle management: if no delivery is active, schedule migration outside state_lock
+            if rec.get("storage_type") == "tmpfs" and active_streams == 0 and pending_requests == 0 and not is_expired and not is_missing:
+                migrations_to_run.append((fid, rec))
 
             if is_expired or is_missing:
                 # Active delivery must never be invalidated by maintenance
@@ -377,6 +416,8 @@ async def run_maintenance_tasks():
                 if fpath:
                     files_to_clean.append(fpath)
                 jobs_to_expire.append((rec.get("job_id"), fid))
+
+        retry_completion_jids = list(pending_completion_retries.keys())
 
         expired_formats = [u for u, rec in format_cache.items() if now > rec["expires"]]
         for u in expired_formats:
@@ -440,6 +481,9 @@ async def run_maintenance_tasks():
                         error=str(tmpfs_err)
                     )
 
+    for fid, rec in migrations_to_run:
+        await migrate_tmpfs_to_disk(fid, rec)
+
     for filepath in files_to_clean:
         cleanup_file(filepath, trigger="maintenance_expiry")
 
@@ -455,6 +499,25 @@ async def run_maintenance_tasks():
                 )
         except Exception as expire_err:
             print(f"Warning: Failed to expire mobile job {jid or fid}: {expire_err}")
+
+    for rjid in retry_completion_jids:
+        try:
+            job_rec = job_manager.get_job(rjid)
+            if not job_rec or job_rec.get("status") == "completed":
+                async with state_lock:
+                    pending_completion_retries.pop(rjid, None)
+                continue
+            job_manager.update_job(rjid, status="completed")
+            async with state_lock:
+                pending_completion_retries.pop(rjid, None)
+        except Exception as retry_err:
+            print(f"Warning: Maintenance retry failed to update job {rjid} to completed: {retry_err}")
+            async with state_lock:
+                rem = pending_completion_retries.get(rjid, 0) - 1
+                if rem <= 0:
+                    pending_completion_retries.pop(rjid, None)
+                else:
+                    pending_completion_retries[rjid] = rem
 
     # Prune expired mobile jobs
     try:
@@ -1062,6 +1125,10 @@ class NginxLogDatagramProtocol(asyncio.DatagramProtocol):
             content_length = str(payload.get("content_length", "0"))
             content_range = payload.get("content_range")
             nginx_request_time_s = payload.get("request_time")
+            remote_port = payload.get("remote_port")
+            nginx_conn = payload.get("conn") if payload.get("conn") is not None else payload.get("nginx_conn")
+            nginx_conn_reqs = payload.get("conn_reqs") if payload.get("conn_reqs") is not None else payload.get("nginx_conn_reqs")
+            request_completion = payload.get("request_completion")
 
             if not file_id or not request_id:
                 return
@@ -1075,6 +1142,10 @@ class NginxLogDatagramProtocol(asyncio.DatagramProtocol):
                     content_length=content_length,
                     content_range=content_range,
                     nginx_request_time_s=nginx_request_time_s,
+                    remote_port=remote_port,
+                    nginx_conn=nginx_conn,
+                    nginx_conn_reqs=nginx_conn_reqs,
+                    request_completion=request_completion,
                     recv_mono=time.perf_counter()
                 )
             )
@@ -1092,10 +1163,21 @@ class NginxLogDatagramProtocol(asyncio.DatagramProtocol):
         content_length: str,
         content_range: typing.Optional[str],
         nginx_request_time_s: typing.Optional[typing.Any] = None,
+        remote_port: typing.Optional[typing.Any] = None,
+        nginx_conn: typing.Optional[typing.Any] = None,
+        nginx_conn_reqs: typing.Optional[typing.Any] = None,
+        request_completion: typing.Optional[str] = None,
         recv_mono: typing.Optional[float] = None
     ):
         t_before_lock = time.perf_counter()
         queue_delay_ms = round((t_before_lock - recv_mono) * 1000.0, 2) if recv_mono is not None else None
+
+        ignored_info = None
+        diag_datagram_payload = None
+        completion_actions = None
+        keep_log_msg = None
+        keep_migrate_rec = None
+
         async with state_lock:
             state_lock_wait_ms = round((time.perf_counter() - t_before_lock) * 1000.0, 2)
             rec = active_file_map.get(file_id)
@@ -1105,126 +1187,270 @@ class NginxLogDatagramProtocol(asyncio.DatagramProtocol):
 
             pending_set = rec.get("pending_requests", set())
             if request_id not in pending_set:
-                print(f"[NGINX_LOG] Event ignored: request_id={request_id} not in pending_requests for file_id={file_id} (pending: {len(pending_set)})")
-                if diagnostic_logger.is_enabled():
-                    diagnostic_logger.log_event(
-                        "nginx_datagram_ignored",
-                        job_id=rec.get("job_id"),
-                        file_id=file_id,
-                        request_id=request_id,
-                        level="WARN",
-                        details={
-                            "reason": "request_id_not_pending",
-                            "status": status,
-                            "bytes_sent": bytes_sent,
-                            "pending_requests": len(pending_set),
-                            "state_lock_wait_ms": state_lock_wait_ms,
-                            "queue_delay_ms": queue_delay_ms
-                        }
-                    )
-                return
-
-            # Always remove the completed/evaluated request ID
-            pending_set.discard(request_id)
-            req_start = rec.get("pending_request_times", {}).pop(request_id, None)
-            reg_to_completion_ms = round(max(0.0, (time.time() - req_start) * 1000.0), 2) if req_start is not None else None
-
-            nginx_transfer_ms = None
-            if nginx_request_time_s is not None:
-                try:
-                    val = float(nginx_request_time_s)
-                    if val >= 0:
-                        nginx_transfer_ms = round(val * 1000.0, 2)
-                except (TypeError, ValueError):
-                    nginx_transfer_ms = None
-
-            # Decrement active_streams exactly once
-            rec["active_streams"] = max(0, rec.get("active_streams", 1) - 1)
-            active_streams_now = rec["active_streams"]
-            peak_active_streams = rec.get("peak_active_streams", active_streams_now)
-            storage_type_now = rec.get("storage_type", "unknown")
-            print(f"[NGINX_LOG] Request removed: file_id={file_id}, request_id={request_id} (remaining pending: {len(pending_set)}, active_streams: {active_streams_now})")
-
-            file_size = rec.get("size", 0)
-            delivered_ranges = rec.setdefault("delivered_ranges", [])
-
-            delivered_interval = None
-            rejection_reason = None
-
-            if status == 200:
-                # HTTP 200 response: require content_length == file_size and accept 0 < bytes_sent <= file_size
-                if file_size <= 0:
-                    rejection_reason = f"invalid recorded file_size ({file_size})"
-                elif not content_length.isdigit():
-                    rejection_reason = f"non-numeric content_length '{content_length}'"
-                elif int(content_length) != file_size:
-                    rejection_reason = f"content_length ({content_length}) != file_size ({file_size})"
-                elif bytes_sent <= 0:
-                    rejection_reason = f"bytes_sent ({bytes_sent}) <= 0"
-                elif bytes_sent > file_size:
-                    rejection_reason = f"bytes_sent ({bytes_sent}) exceeds file_size ({file_size})"
-                else:
-                    delivered_interval = (0, bytes_sent)
-
-            elif status == 206:
-                # Partial response / Range event: parse and validate Content-Range header
-                clean_range = str(content_range).strip() if content_range else None
-
-                if not clean_range or clean_range == "-":
-                    rejection_reason = "missing or empty Content-Range header"
-                elif file_size <= 0:
-                    rejection_reason = f"invalid recorded file_size ({file_size})"
-                else:
-                    match = re.match(r"^bytes\s+(\d+)-(\d+)/(?:\*|(\d+))$", clean_range)
-                    if not match:
-                        rejection_reason = f"malformed Content-Range syntax '{clean_range}'"
-                    else:
-                        range_start = int(match.group(1))
-                        range_end = int(match.group(2))
-                        instance_length = int(match.group(3)) if match.group(3) else file_size
-                        expected_length = range_end - range_start + 1
-
-                        if range_start > range_end or expected_length <= 0:
-                            rejection_reason = f"invalid range bounds: start ({range_start}) > end ({range_end})"
-                        elif range_start < 0 or range_end >= file_size:
-                            rejection_reason = f"range bounds [{range_start}, {range_end}] exceed file bounds [0, {file_size - 1}]"
-                        elif instance_length != file_size:
-                            rejection_reason = f"instance_length ({instance_length}) != file_size ({file_size})"
-                        elif not content_length.isdigit():
-                            rejection_reason = f"non-numeric content_length '{content_length}'"
-                        elif int(content_length) != expected_length:
-                            rejection_reason = f"content_length ({content_length}) != expected_length ({expected_length})"
-                        elif bytes_sent <= 0:
-                            rejection_reason = f"bytes_sent ({bytes_sent}) <= 0"
-                        elif bytes_sent > expected_length:
-                            rejection_reason = f"bytes_sent ({bytes_sent}) exceeds expected_length ({expected_length})"
-                        else:
-                            delivered_interval = (range_start, range_start + bytes_sent)
+                ignored_info = (rec.get("job_id"), len(pending_set))
             else:
-                rejection_reason = f"unsupported or non-delivery HTTP status {status}"
+                # Always remove the completed/evaluated request ID
+                pending_set.discard(request_id)
+                req_start = rec.get("pending_request_times", {}).pop(request_id, None)
+                req_meta = rec.get("pending_request_meta", {}).pop(request_id, None) or {}
+                reg_to_completion_ms = round(max(0.0, (time.time() - req_start) * 1000.0), 2) if req_start is not None else None
 
-            # Log concise diagnostics for EVERY completion event
-            if delivered_interval:
+                nginx_transfer_ms = None
+                if nginx_request_time_s is not None:
+                    try:
+                        val = float(nginx_request_time_s)
+                        if val >= 0:
+                            nginx_transfer_ms = round(val * 1000.0, 2)
+                    except (TypeError, ValueError):
+                        nginx_transfer_ms = None
+
+                # Decrement active_streams exactly once
+                rec["active_streams"] = max(0, rec.get("active_streams", 1) - 1)
+                active_streams_now = rec["active_streams"]
+                peak_active_streams = rec.get("peak_active_streams", active_streams_now)
+                storage_type_now = rec.get("storage_type", "unknown")
+
+                file_size = rec.get("size", 0)
+                delivered_ranges = rec.setdefault("delivered_ranges", [])
+
+                delivered_interval = None
+                rejection_reason = None
+
+                if status == 200:
+                    # HTTP 200 response: require content_length == file_size and accept 0 < bytes_sent <= file_size
+                    if file_size <= 0:
+                        rejection_reason = f"invalid recorded file_size ({file_size})"
+                    elif not content_length.isdigit():
+                        rejection_reason = f"non-numeric content_length '{content_length}'"
+                    elif int(content_length) != file_size:
+                        rejection_reason = f"content_length ({content_length}) != file_size ({file_size})"
+                    elif bytes_sent <= 0:
+                        rejection_reason = f"bytes_sent ({bytes_sent}) <= 0"
+                    elif bytes_sent > file_size:
+                        rejection_reason = f"bytes_sent ({bytes_sent}) exceeds file_size ({file_size})"
+                    else:
+                        delivered_interval = (0, bytes_sent)
+
+                elif status == 206:
+                    # Partial response / Range event: parse and validate Content-Range header
+                    clean_range = str(content_range).strip() if content_range else None
+
+                    if not clean_range or clean_range == "-":
+                        rejection_reason = "missing or empty Content-Range header"
+                    elif file_size <= 0:
+                        rejection_reason = f"invalid recorded file_size ({file_size})"
+                    else:
+                        match = re.match(r"^bytes\s+(\d+)-(\d+)/(?:\*|(\d+))$", clean_range)
+                        if not match:
+                            rejection_reason = f"malformed Content-Range syntax '{clean_range}'"
+                        else:
+                            range_start = int(match.group(1))
+                            range_end = int(match.group(2))
+                            instance_length = int(match.group(3)) if match.group(3) else file_size
+                            expected_length = range_end - range_start + 1
+
+                            if range_start > range_end or expected_length <= 0:
+                                rejection_reason = f"invalid range bounds: start ({range_start}) > end ({range_end})"
+                            elif range_start < 0 or range_end >= file_size:
+                                rejection_reason = f"range bounds [{range_start}, {range_end}] exceed file bounds [0, {file_size - 1}]"
+                            elif instance_length != file_size:
+                                rejection_reason = f"instance_length ({instance_length}) != file_size ({file_size})"
+                            elif not content_length.isdigit():
+                                rejection_reason = f"non-numeric content_length '{content_length}'"
+                            elif int(content_length) != expected_length:
+                                rejection_reason = f"content_length ({content_length}) != expected_length ({expected_length})"
+                            elif bytes_sent <= 0:
+                                rejection_reason = f"bytes_sent ({bytes_sent}) <= 0"
+                            elif bytes_sent > expected_length:
+                                rejection_reason = f"bytes_sent ({bytes_sent}) exceeds expected_length ({expected_length})"
+                            else:
+                                delivered_interval = (range_start, range_start + bytes_sent)
+                else:
+                    rejection_reason = f"unsupported or non-delivery HTTP status {status}"
+
+                if delivered_interval:
+                    rec["delivered_ranges"] = add_delivered_range(
+                        delivered_ranges,
+                        delivered_interval[0],
+                        delivered_interval[1]
+                    )
+
+                remaining_requests = len(pending_set)
+                fully_covered = is_fully_covered(rec.get("delivered_ranges", []), file_size)
+
+                ds = rec.setdefault("diag_stats", {})
+                ds["datagrams_received"] = ds.get("datagrams_received", 0) + 1
+                if remote_port is not None:
+                    ds["datagrams_with_remote_port"] = ds.get("datagrams_with_remote_port", 0) + 1
+                if nginx_conn is not None:
+                    ds["datagrams_with_nginx_conn"] = ds.get("datagrams_with_nginx_conn", 0) + 1
+                if nginx_transfer_ms is not None:
+                    ds["datagrams_with_request_time"] = ds.get("datagrams_with_request_time", 0) + 1
+                reg_client_port = req_meta.get("client_port")
+                port_mismatch = (reg_client_port is not None and remote_port is not None and str(reg_client_port) != str(remote_port))
+                if port_mismatch:
+                    ds["port_mismatches"] = ds.get("port_mismatches", 0) + 1
+
+                diag_datagram_payload = {
+                    "job_id": rec.get("job_id"),
+                    "file_size": file_size,
+                    "delivered_interval": delivered_interval,
+                    "rejection_reason": rejection_reason,
+                    "nginx_transfer_ms": nginx_transfer_ms,
+                    "reg_to_completion_ms": reg_to_completion_ms,
+                    "remaining_requests": remaining_requests,
+                    "active_streams_now": active_streams_now,
+                    "peak_active_streams": peak_active_streams,
+                    "storage_type_now": storage_type_now,
+                    "state_lock_wait_ms": state_lock_wait_ms,
+                    "worker_id": req_meta.get("worker_id"),
+                    "client_ip": req_meta.get("client_ip"),
+                    "client_port": reg_client_port,
+                    "http_version": req_meta.get("http_version"),
+                    "port_mismatch": port_mismatch,
+                }
+
+                if fully_covered and remaining_requests == 0:
+                    jid = rec.get("job_id")
+                    first_req_mono = rec.get("delivery_first_req_mono")
+                    total_reqs = rec.get("total_delivery_requests", 0)
+                    delivered_snapshot = list(rec.get("delivered_ranges", []))
+                    should_finalize_job = bool(jid and not rec.get("completion_recorded"))
+                    if should_finalize_job:
+                        rec["completion_recorded"] = True
+
+                    record_id = id(rec)
+                    filepath = rec["filepath"]
+
+                    async def delayed_quiet_period_cleanup():
+                        retry_finalize_jid = None
+                        migrate_after_lock = None
+                        try:
+                            await asyncio.sleep(X_ACCEL_QUIET_PERIOD_SECONDS)
+                            async with state_lock:
+                                current_rec = active_file_map.get(file_id)
+                                # Re-verify record identity, zero pending requests, and complete byte coverage
+                                if (
+                                    current_rec is not None and
+                                    id(current_rec) == record_id and
+                                    len(current_rec.get("pending_requests", set())) == 0 and
+                                    is_fully_covered(current_rec.get("delivered_ranges", []), current_rec.get("size", 0))
+                                ):
+                                    if jid and not current_rec.get("completion_recorded"):
+                                        current_rec["completion_recorded"] = True
+                                        retry_finalize_jid = jid
+                                    current_filepath = current_rec.get("filepath") or filepath
+                                    print(f"[NGINX_LOG] Decision: DELETE file_id={file_id} (quiet period elapsed, 0 pending requests, full coverage verified)")
+                                    active_file_map.pop(file_id, None)
+                                    if pending_disconnect_cleanups.get(file_id) is this_task:
+                                        pending_disconnect_cleanups.pop(file_id, None)
+                                    cleanup_file(current_filepath, trigger="nginx_quiet_period_elapsed", job_id=jid, file_id=file_id)
+                                    if current_filepath != filepath and os.path.exists(filepath):
+                                        cleanup_file(filepath, trigger="nginx_quiet_period_elapsed_original")
+                                else:
+                                    if (
+                                        jid and
+                                        current_rec is not None and
+                                        id(current_rec) == record_id and
+                                        not current_rec.get("completion_recorded") and
+                                        is_fully_covered(current_rec.get("delivered_ranges", []), current_rec.get("size", 0))
+                                    ):
+                                        current_rec["completion_recorded"] = True
+                                        retry_finalize_jid = jid
+                                    print(f"[NGINX_LOG] Decision: KEEP file_id={file_id} (quiet period cancelled or new requests registered)")
+                                    if (
+                                        current_rec is not None and
+                                        len(current_rec.get("pending_requests", set())) == 0 and
+                                        current_rec.get("active_streams", 0) == 0 and
+                                        current_rec.get("storage_type") == "tmpfs"
+                                    ):
+                                        migrate_after_lock = current_rec
+                        except asyncio.CancelledError:
+                            pass
+                        finally:
+                            async with state_lock:
+                                if pending_disconnect_cleanups.get(file_id) is this_task:
+                                    pending_disconnect_cleanups.pop(file_id, None)
+                            if retry_finalize_jid:
+                                try:
+                                    job_manager.update_job(retry_finalize_jid, status="completed")
+                                except Exception as jm_err:
+                                    print(f"[NGINX_LOG] Warning: Retry failed to update job {retry_finalize_jid} to completed: {jm_err}")
+                            if migrate_after_lock is not None:
+                                await migrate_tmpfs_to_disk(file_id, migrate_after_lock)
+
+                    existing_timer = pending_disconnect_cleanups.pop(file_id, None)
+                    if existing_timer:
+                        existing_timer.cancel()
+                    this_task = asyncio.create_task(delayed_quiet_period_cleanup())
+                    pending_disconnect_cleanups[file_id] = this_task
+
+                    completion_actions = {
+                        "jid": jid,
+                        "record_id": record_id,
+                        "should_finalize_job": should_finalize_job,
+                        "file_size": file_size,
+                        "first_req_mono": first_req_mono,
+                        "peak_active_streams": peak_active_streams,
+                        "total_reqs": total_reqs,
+                        "storage_type_now": storage_type_now,
+                        "delivered_snapshot": delivered_snapshot,
+                        "diag_stats": dict(ds),
+                    }
+                else:
+                    coverage_info = list(rec.get("delivered_ranges", []))
+                    keep_log_msg = f"[NGINX_LOG] Decision: KEEP file_id={file_id} (covered={coverage_info}, file_size={file_size}, pending_requests={remaining_requests}, active_streams={active_streams_now})"
+                    # Skip immediate tmpfs->disk migration on 1-byte size probe (Range: bytes=0-0)
+                    is_probe_event = (delivered_interval == (0, 1) and file_size > 1)
+                    if remaining_requests == 0 and active_streams_now == 0 and not is_probe_event:
+                        if rec.get("storage_type") == "tmpfs":
+                            keep_migrate_rec = rec
+
+        if ignored_info is not None:
+            ign_jid, ign_pending = ignored_info
+            print(f"[NGINX_LOG] Event ignored: request_id={request_id} not in pending_requests for file_id={file_id} (pending: {ign_pending})")
+            if diagnostic_logger.is_enabled():
+                diagnostic_logger.log_event(
+                    "nginx_datagram_ignored",
+                    job_id=ign_jid,
+                    file_id=file_id,
+                    request_id=request_id,
+                    level="WARN",
+                    details={
+                        "reason": "request_id_not_pending",
+                        "status": status,
+                        "bytes_sent": bytes_sent,
+                        "pending_requests": ign_pending,
+                        "state_lock_wait_ms": state_lock_wait_ms,
+                        "queue_delay_ms": queue_delay_ms
+                    }
+                )
+            return
+
+        if diag_datagram_payload:
+            d = diag_datagram_payload
+            print(f"[NGINX_LOG] Request removed: file_id={file_id}, request_id={request_id} (remaining pending: {d['remaining_requests']}, active_streams: {d['active_streams_now']})")
+            if d["delivered_interval"]:
                 print(
                     f"[NGINX_LOG] Event accepted: request_id={request_id}, status={status}, "
                     f"bytes_sent={bytes_sent}, content_length={content_length}, "
-                    f"content_range={content_range}, file_size={file_size} -> "
-                    f"accepted interval: {delivered_interval} for file_id={file_id}"
+                    f"content_range={content_range}, file_size={d['file_size']} -> "
+                    f"accepted interval: {d['delivered_interval']} for file_id={file_id}"
                 )
             else:
                 print(
                     f"[NGINX_LOG] Event rejected: request_id={request_id}, status={status}, "
                     f"bytes_sent={bytes_sent}, content_length={content_length}, "
-                    f"content_range={content_range}, file_size={file_size} -> "
-                    f"reason: {rejection_reason} for file_id={file_id}"
+                    f"content_range={content_range}, file_size={d['file_size']} -> "
+                    f"reason: {d['rejection_reason']} for file_id={file_id}"
                 )
 
             if diagnostic_logger.is_enabled():
-                if nginx_transfer_ms is not None and nginx_transfer_ms > 0:
-                    effective_duration_ms = nginx_transfer_ms
+                if d["nginx_transfer_ms"] is not None and d["nginx_transfer_ms"] > 0:
+                    effective_duration_ms = d["nginx_transfer_ms"]
                     timing_source = "nginx_request_time"
                 else:
-                    effective_duration_ms = reg_to_completion_ms
+                    effective_duration_ms = d["reg_to_completion_ms"]
                     timing_source = "registration_to_datagram"
 
                 chunk_mb_s = (
@@ -1234,10 +1460,10 @@ class NginxLogDatagramProtocol(asyncio.DatagramProtocol):
                 )
                 diagnostic_logger.log_event(
                     "nginx_datagram_received",
-                    job_id=rec.get("job_id"),
+                    job_id=d["job_id"],
                     file_id=file_id,
                     request_id=request_id,
-                    level="WARN" if rejection_reason else "INFO",
+                    level="WARN" if d["rejection_reason"] else "INFO",
                     duration_ms=effective_duration_ms,
                     details={
                         "request_id": request_id,
@@ -1245,130 +1471,143 @@ class NginxLogDatagramProtocol(asyncio.DatagramProtocol):
                         "bytes_sent": bytes_sent,
                         "content_length": content_length,
                         "content_range": content_range,
-                        "delivered_interval": delivered_interval,
-                        "rejection_reason": rejection_reason,
-                        "is_incomplete": bool(rejection_reason),
-                        "file_size": file_size,
-                        "nginx_transfer_ms": nginx_transfer_ms,
-                        "registration_to_completion_ms": reg_to_completion_ms,
+                        "delivered_interval": d["delivered_interval"],
+                        "rejection_reason": d["rejection_reason"],
+                        "is_incomplete": bool(d["rejection_reason"]),
+                        "file_size": d["file_size"],
+                        "nginx_transfer_ms": d["nginx_transfer_ms"],
+                        "registration_to_completion_ms": d["reg_to_completion_ms"],
                         "timing_source": timing_source,
                         "chunk_mb_s": chunk_mb_s,
-                        "pending_requests": len(pending_set),
-                        "active_streams": active_streams_now,
-                        "peak_active_streams": peak_active_streams,
-                        "storage_type": storage_type_now,
-                        "state_lock_wait_ms": state_lock_wait_ms,
-                        "queue_delay_ms": queue_delay_ms
+                        "pending_requests": d["remaining_requests"],
+                        "active_streams": d["active_streams_now"],
+                        "peak_active_streams": d["peak_active_streams"],
+                        "storage_type": d["storage_type_now"],
+                        "state_lock_wait_ms": d["state_lock_wait_ms"],
+                        "queue_delay_ms": queue_delay_ms,
+                        "worker_id": d["worker_id"],
+                        "client_ip": d["client_ip"],
+                        "client_port": d["client_port"],
+                        "http_version": d["http_version"],
+                        "remote_port": remote_port,
+                        "port_mismatch": d["port_mismatch"],
+                        "nginx_conn": nginx_conn,
+                        "nginx_conn_reqs": nginx_conn_reqs,
+                        "request_completion": request_completion
                     }
                 )
 
-            if delivered_interval:
-                rec["delivered_ranges"] = add_delivered_range(
-                    delivered_ranges,
-                    delivered_interval[0],
-                    delivered_interval[1]
+        if completion_actions:
+            ca = completion_actions
+            jid = ca["jid"]
+            if ca["should_finalize_job"]:
+                update_ok = False
+                try:
+                    job_manager.update_job(jid, status="completed")
+                    update_ok = True
+                except Exception as jm_err:
+                    print(f"[NGINX_LOG] Warning: Failed to update job {jid} to completed: {jm_err}")
+                if not update_ok:
+                    async with state_lock:
+                        curr_rec = active_file_map.get(file_id)
+                        if curr_rec is not None and id(curr_rec) == ca["record_id"]:
+                            curr_rec["completion_recorded"] = False
+                diagnostic_timing.tracker.record_delivery_end(jid, bytes_delivered=ca["file_size"])
+
+            if diagnostic_logger.is_enabled():
+                first_req_mono = ca["first_req_mono"]
+                agg_ms = round((time.perf_counter() - first_req_mono) * 1000.0, 2) if first_req_mono is not None else None
+                agg_mb_s = (
+                    round((ca["file_size"] / (1024.0 * 1024.0)) / (agg_ms / 1000.0), 2)
+                    if (agg_ms and agg_ms > 0 and ca["file_size"] > 0)
+                    else None
+                )
+                diagnostic_logger.log_event(
+                    "aggregate_delivery_completed",
+                    job_id=jid,
+                    file_id=file_id,
+                    duration_ms=agg_ms,
+                    details={
+                        "delivery_mode": "nginx_xaccel",
+                        "file_size": ca["file_size"],
+                        "aggregate_mb_s": agg_mb_s,
+                        "peak_active_streams": ca["peak_active_streams"],
+                        "total_requests": ca["total_reqs"],
+                        "storage_type": ca["storage_type_now"]
+                    }
+                )
+                ds = ca.get("diag_stats") or {}
+                reqs_total = ds.get("requests_total", 0)
+                explicit_workers = ds.get("requests_explicit_worker", 0)
+                client_ports = ds.get("requests_with_client_port", 0)
+                dgrams_total = ds.get("datagrams_received", 0)
+                dgram_ports = ds.get("datagrams_with_remote_port", 0)
+                dgram_conns = ds.get("datagrams_with_nginx_conn", 0)
+                dgram_times = ds.get("datagrams_with_request_time", 0)
+                log_dir = os.path.dirname(diagnostic_logger.get_log_path())
+                host_sampler_active = os.path.exists(diagnostic_logger.get_sampling_signal_path()) and os.path.exists(diagnostic_logger.get_host_log_path())
+                pcap_capture_active = os.path.exists(os.path.join(log_dir, "tcpdump_capture.pid"))
+                unavailable = ["client_side_pcap_for_loss_direction"]
+                if explicit_workers < reqs_total:
+                    unavailable.append("explicit_x_worker_id")
+                if client_ports == 0 and dgram_ports == 0:
+                    unavailable.append("client_ephemeral_port")
+                if dgram_conns == 0:
+                    unavailable.append("nginx_connection_id")
+                if dgram_times == 0:
+                    unavailable.append("nginx_request_time")
+                if not host_sampler_active:
+                    unavailable.append("host_metrics_sampler")
+                if not pcap_capture_active:
+                    unavailable.append("server_pcap_capture")
+                diagnostic_logger.log_event(
+                    "diagnostic_completeness_assessment",
+                    job_id=jid,
+                    file_id=file_id,
+                    details={
+                        "worker_to_request_mapping": "deterministic" if (reqs_total > 0 and explicit_workers == reqs_total) else "fallback_seq_only",
+                        "connection_to_socket_mapping": "deterministic" if (client_ports > 0 or dgram_ports > 0) else "missing_client_and_remote_port",
+                        "nginx_connection_reuse_tracking": "available" if dgram_conns > 0 else "missing_nginx_conn_fields",
+                        "nginx_transfer_timing": "available" if dgram_times > 0 else "missing_nginx_request_time",
+                        "host_sampler_active": host_sampler_active,
+                        "pcap_capture_active": pcap_capture_active,
+                        "packet_loss_direction": "indeterminate_server_only",
+                        "port_mismatches": ds.get("port_mismatches", 0),
+                        "requests_total": reqs_total,
+                        "datagrams_received": dgrams_total,
+                        "unavailable_metrics": unavailable,
+                        "server_side_ready": (
+                            reqs_total > 0
+                            and explicit_workers == reqs_total
+                            and (client_ports > 0 or dgram_ports > 0)
+                            and dgram_conns > 0
+                            and dgram_times > 0
+                            and host_sampler_active
+                            and pcap_capture_active
+                        )
+                    }
                 )
 
-            remaining_requests = len(pending_set)
-            fully_covered = is_fully_covered(rec.get("delivered_ranges", []), file_size)
+            if ca["should_finalize_job"]:
+                diagnostic_logger.deactivate_job(jid)
 
-            if fully_covered and remaining_requests == 0:
-                jid = rec.get("job_id")
-                if jid:
-                    try:
-                        job_manager.update_job(jid, status="completed")
-                    except Exception as jm_err:
-                        print(f"[NGINX_LOG] Warning: Failed to update job {jid} to completed: {jm_err}")
-                    diagnostic_timing.tracker.record_delivery_end(jid, bytes_delivered=file_size)
-                    diagnostic_logger.deactivate_job(jid)
-
-                if diagnostic_logger.is_enabled():
-                    first_req_mono = rec.get("delivery_first_req_mono")
-                    agg_ms = round((time.perf_counter() - first_req_mono) * 1000.0, 2) if first_req_mono is not None else None
-                    agg_mb_s = (
-                        round((file_size / (1024.0 * 1024.0)) / (agg_ms / 1000.0), 2)
-                        if (agg_ms and agg_ms > 0 and file_size > 0)
-                        else None
-                    )
-                    diagnostic_logger.log_event(
-                        "aggregate_delivery_completed",
-                        job_id=jid,
-                        file_id=file_id,
-                        duration_ms=agg_ms,
-                        details={
-                            "delivery_mode": "nginx_xaccel",
-                            "file_size": file_size,
-                            "aggregate_mb_s": agg_mb_s,
-                            "peak_active_streams": peak_active_streams,
-                            "total_requests": rec.get("total_delivery_requests", 0),
-                            "storage_type": storage_type_now
-                        }
-                    )
-
-                print(f"[NGINX_LOG] Scheduling 5s quiet period before deletion for file_id={file_id}")
-                if diagnostic_logger.is_enabled():
-                    diagnostic_logger.log_event(
-                        "nginx_quiet_period_scheduled",
-                        job_id=jid,
-                        file_id=file_id,
-                        details={
-                            "file_id": file_id,
-                            "quiet_period_seconds": X_ACCEL_QUIET_PERIOD_SECONDS,
-                            "delivered_ranges": rec.get("delivered_ranges", []),
-                            "file_size": file_size
-                        }
-                    )
-                record_id = id(rec)
-                filepath = rec["filepath"]
-
-                async def delayed_quiet_period_cleanup():
-                    try:
-                        await asyncio.sleep(X_ACCEL_QUIET_PERIOD_SECONDS)
-                        async with state_lock:
-                            current_rec = active_file_map.get(file_id)
-                            # Re-verify record identity, zero pending requests, and complete byte coverage
-                            if (
-                                current_rec is not None and
-                                id(current_rec) == record_id and
-                                len(current_rec.get("pending_requests", set())) == 0 and
-                                is_fully_covered(current_rec.get("delivered_ranges", []), current_rec.get("size", 0))
-                            ):
-                                current_filepath = current_rec.get("filepath") or filepath
-                                print(f"[NGINX_LOG] Decision: DELETE file_id={file_id} (quiet period elapsed, 0 pending requests, full coverage verified)")
-                                active_file_map.pop(file_id, None)
-                                if pending_disconnect_cleanups.get(file_id) is this_task:
-                                    pending_disconnect_cleanups.pop(file_id, None)
-                                cleanup_file(current_filepath, trigger="nginx_quiet_period_elapsed", job_id=jid, file_id=file_id)
-                                if current_filepath != filepath and os.path.exists(filepath):
-                                    cleanup_file(filepath, trigger="nginx_quiet_period_elapsed_original")
-                            else:
-                                print(f"[NGINX_LOG] Decision: KEEP file_id={file_id} (quiet period cancelled or new requests registered)")
-                                if (
-                                    current_rec is not None and
-                                    len(current_rec.get("pending_requests", set())) == 0 and
-                                    current_rec.get("active_streams", 0) == 0 and
-                                    current_rec.get("storage_type") == "tmpfs"
-                                ):
-                                    await migrate_tmpfs_to_disk(file_id, current_rec)
-                    except asyncio.CancelledError:
-                        pass
-                    finally:
-                        async with state_lock:
-                            if pending_disconnect_cleanups.get(file_id) is this_task:
-                                pending_disconnect_cleanups.pop(file_id, None)
-
-                existing_timer = pending_disconnect_cleanups.pop(file_id, None)
-                if existing_timer:
-                    existing_timer.cancel()
-                this_task = asyncio.create_task(delayed_quiet_period_cleanup())
-                pending_disconnect_cleanups[file_id] = this_task
-            else:
-                coverage_info = rec.get("delivered_ranges", [])
-                active_streams = rec.get("active_streams", 0)
-                print(f"[NGINX_LOG] Decision: KEEP file_id={file_id} (covered={coverage_info}, file_size={file_size}, pending_requests={remaining_requests}, active_streams={active_streams})")
-                if remaining_requests == 0 and active_streams == 0:
-                    if rec.get("storage_type") == "tmpfs":
-                        await migrate_tmpfs_to_disk(file_id, rec)
+            print(f"[NGINX_LOG] Scheduling 5s quiet period before deletion for file_id={file_id}")
+            if diagnostic_logger.is_enabled():
+                diagnostic_logger.log_event(
+                    "nginx_quiet_period_scheduled",
+                    job_id=jid,
+                    file_id=file_id,
+                    details={
+                        "file_id": file_id,
+                        "quiet_period_seconds": X_ACCEL_QUIET_PERIOD_SECONDS,
+                        "delivered_ranges": ca["delivered_snapshot"],
+                        "file_size": ca["file_size"]
+                    }
+                )
+        elif keep_log_msg:
+            print(keep_log_msg)
+            if keep_migrate_rec is not None:
+                await migrate_tmpfs_to_disk(file_id, keep_migrate_rec)
 
 ### --- 8.2: STREAMING RESPONSE WRAPPER --- ###
 class ResilientFileResponse(FileResponse):
@@ -1390,6 +1629,14 @@ class ResilientFileResponse(FileResponse):
                 completed = True
 
         try:
+            # Starlette FileResponse only processes Range headers when status_code == 200.
+            # Preserve status_code=206 at construction time for callers inspecting .status_code,
+            # and normalize to 200 during ASGI dispatch when a Range header is present.
+            if self.status_code == 206 and scope.get("type") == "http":
+                for k, _ in scope.get("headers", []):
+                    if k.lower() == b"range":
+                        self.status_code = 200
+                        break
             await super().__call__(scope, receive, tracking_send)
         finally:
             if not callback_executed:
@@ -1439,6 +1686,7 @@ async def lifespan(app: FastAPI):
         active_downloads.clear()
         active_download_tasks.clear()
         pending_disconnect_cleanups.clear()
+        pending_completion_retries.clear()
         format_cache.clear()
         web_cookie_retry_tokens.clear()
 
@@ -2267,53 +2515,65 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
     validate_uuid(file_id)
 
     t_lock_req = time.perf_counter()
-    async with state_lock:
-        state_lock_wait_ms = round((time.perf_counter() - t_lock_req) * 1000.0, 2)
-        file_record = active_file_map.get(file_id)
-        if not file_record:
-            job_manager.expire_job_asset(job_id=job_id, file_id=file_id)
-            if job_id:
-                diagnostic_logger.deactivate_job(job_id)
-            raise HTTPException(status_code=404, detail="Asset expired, invalid, or already downloaded.")
+    while True:
+        mig_ev = None
+        async with state_lock:
+            state_lock_wait_ms = round((time.perf_counter() - t_lock_req) * 1000.0, 2)
+            file_record = active_file_map.get(file_id)
+            if not file_record:
+                job_manager.expire_job_asset(job_id=job_id, file_id=file_id)
+                if job_id:
+                    diagnostic_logger.deactivate_job(job_id)
+                raise HTTPException(status_code=404, detail="Asset expired, invalid, or already downloaded.")
 
-        if job_id:
-            file_record["job_id"] = job_id
-        resolved_job_id = file_record.get("job_id") or job_id
+            if file_record.get("is_migrating"):
+                mig_ev = file_record.get("migration_event")
+            else:
+                if job_id:
+                    file_record["job_id"] = job_id
+                resolved_job_id = file_record.get("job_id") or job_id
 
-        # Cancel any pending 60s disconnect cleanup timer before registering a new stream
-        pending_timer = pending_disconnect_cleanups.pop(file_id, None)
-        if pending_timer:
-            pending_timer.cancel()
+                # Cancel any pending 60s disconnect cleanup timer before registering a new stream
+                pending_timer = pending_disconnect_cleanups.pop(file_id, None)
+                if pending_timer:
+                    pending_timer.cancel()
 
-        file_record["active_streams"] = file_record.get("active_streams", 0) + 1
-        current_active_streams = file_record["active_streams"]
-        file_record["peak_active_streams"] = max(file_record.get("peak_active_streams", 0), current_active_streams)
-        peak_active_streams = file_record["peak_active_streams"]
-        file_record.setdefault("delivery_first_req_mono", time.perf_counter())
-        file_record["total_delivery_requests"] = file_record.get("total_delivery_requests", 0) + 1
-        filepath = file_record["filepath"]
-        file_size = file_record.get("size", 0)
-        storage_type = file_record.get("storage_type", "disk")
-        record_id = id(file_record)
+                file_record["active_streams"] = file_record.get("active_streams", 0) + 1
+                current_active_streams = file_record["active_streams"]
+                file_record["peak_active_streams"] = max(file_record.get("peak_active_streams", 0), current_active_streams)
+                peak_active_streams = file_record["peak_active_streams"]
+                file_record.setdefault("delivery_first_req_mono", time.perf_counter())
+                file_record["total_delivery_requests"] = file_record.get("total_delivery_requests", 0) + 1
+                worker_seq = file_record["total_delivery_requests"]
+                filepath = file_record["filepath"]
+                file_size = file_record.get("size", 0)
+                storage_type = file_record.get("storage_type", "disk")
+                record_id = id(file_record)
 
-        # Check for asset expiration or disk absence
-        if time.time() >= file_record["expires"]:
-            file_record["active_streams"] = max(0, file_record["active_streams"] - 1)
-            active_file_map.pop(file_id, None)
-            cleanup_file(filepath, trigger="asset_expired", job_id=resolved_job_id, file_id=file_id)
-            job_manager.expire_job_asset(job_id=resolved_job_id, file_id=file_id)
-            raise HTTPException(status_code=404, detail="Asset has expired.")
+                # Check for asset expiration or disk absence
+                if time.time() >= file_record["expires"]:
+                    file_record["active_streams"] = max(0, file_record["active_streams"] - 1)
+                    active_file_map.pop(file_id, None)
+                    cleanup_file(filepath, trigger="asset_expired", job_id=resolved_job_id, file_id=file_id)
+                    job_manager.expire_job_asset(job_id=resolved_job_id, file_id=file_id)
+                    raise HTTPException(status_code=404, detail="Asset has expired.")
 
-        t_fs_start = time.perf_counter()
-        path_exists = os.path.exists(filepath)
-        fs_check_ms = round((time.perf_counter() - t_fs_start) * 1000.0, 2)
-        if not path_exists:
-            file_record["active_streams"] = max(0, file_record["active_streams"] - 1)
-            active_file_map.pop(file_id, None)
-            job_manager.expire_job_asset(job_id=resolved_job_id, file_id=file_id)
-            if resolved_job_id:
-                diagnostic_logger.deactivate_job(resolved_job_id)
-            raise HTTPException(status_code=404, detail="Asset no longer exists on disk.")
+                t_fs_start = time.perf_counter()
+                path_exists = os.path.exists(filepath)
+                fs_check_ms = round((time.perf_counter() - t_fs_start) * 1000.0, 2)
+                if not path_exists:
+                    file_record["active_streams"] = max(0, file_record["active_streams"] - 1)
+                    active_file_map.pop(file_id, None)
+                    job_manager.expire_job_asset(job_id=resolved_job_id, file_id=file_id)
+                    if resolved_job_id:
+                        diagnostic_logger.deactivate_job(resolved_job_id)
+                    raise HTTPException(status_code=404, detail="Asset no longer exists on disk.")
+                break
+
+        if mig_ev is not None:
+            await mig_ev.wait()
+        else:
+            await asyncio.sleep(0.02)
 
     # Flag indicating whether cleanup responsibility has been transferred to response callbacks / Nginx registration
     cleanup_registered = False
@@ -2352,20 +2612,77 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
         range_header = request.headers.get("range", "").strip() if request.headers else ""
         is_range_request = bool(range_header)
         range_bounds = None
-        if is_range_request and range_header.startswith("bytes="):
-            parts = range_header[6:].split("-")
-            if len(parts) == 2:
-                try:
-                    r_start = int(parts[0]) if parts[0] else 0
-                    r_end = int(parts[1]) if parts[1] else (file_size - 1)
-                    r_end = min(r_end, file_size - 1)
-                    if 0 <= r_start <= r_end < file_size:
-                        range_bounds = (r_start, r_end + 1)
-                except ValueError:
-                    range_bounds = None
+        range_invalid = False
+        range_unsatisfiable = False
+        if is_range_request:
+            if not range_header.lower().startswith("bytes="):
+                range_invalid = True
+            else:
+                range_spec = range_header[6:].strip()
+                if "," in range_spec:
+                    raise HTTPException(status_code=400, detail="Multiple byte ranges are not supported.")
+                parts = range_spec.split("-")
+                if len(parts) != 2 or (not parts[0].strip() and not parts[1].strip()):
+                    range_invalid = True
+                else:
+                    s_part = parts[0].strip()
+                    e_part = parts[1].strip()
+                    try:
+                        if not s_part:
+                            suffix_len = int(e_part)
+                            if suffix_len <= 0 or file_size <= 0:
+                                range_unsatisfiable = True
+                            else:
+                                r_start = max(0, file_size - suffix_len)
+                                range_bounds = (r_start, file_size)
+                        elif not e_part:
+                            r_start = int(s_part)
+                            if r_start < 0:
+                                range_invalid = True
+                            elif r_start >= file_size:
+                                range_unsatisfiable = True
+                            else:
+                                range_bounds = (r_start, file_size)
+                        else:
+                            r_start = int(s_part)
+                            r_end = int(e_part)
+                            if r_start < 0 or r_end < 0 or r_start > r_end:
+                                range_invalid = True
+                            elif r_start >= file_size:
+                                range_unsatisfiable = True
+                            else:
+                                r_end = min(r_end, file_size - 1)
+                                range_bounds = (r_start, r_end + 1)
+                    except ValueError:
+                        range_invalid = True
+
+        if range_unsatisfiable:
+            raise HTTPException(
+                status_code=416,
+                detail="Requested range not satisfiable.",
+                headers={"Content-Range": f"bytes */{file_size}"}
+            )
+        if range_invalid:
+            raise HTTPException(status_code=400, detail="Malformed Range header.")
 
         request_id = str(uuid.uuid4()) if USE_X_ACCEL_REDIRECT else None
         client_ip = get_client_ip(request) if request else None
+        raw_client_port = (
+            request.headers.get("x-real-port")
+            or request.headers.get("x-client-port")
+            or request.headers.get("x-forwarded-port")
+        ) if (request and request.headers) else None
+        client_port = int(raw_client_port) if (raw_client_port and raw_client_port.isdigit()) else None
+        raw_worker_id = request.headers.get("x-worker-id", "").strip() if (request and request.headers) else ""
+        has_explicit_worker_id = bool(raw_worker_id)
+        worker_id = raw_worker_id or f"req_{worker_seq}"
+        http_version = request.scope.get("http_version") if request else None
+        ingress_nginx_conn = (
+            request.headers.get("x-nginx-connection") or request.headers.get("x-connection-id")
+        ) if (request and request.headers) else None
+        ingress_nginx_conn_reqs = (
+            request.headers.get("x-nginx-connection-requests")
+        ) if (request and request.headers) else None
         requested_bytes = (range_bounds[1] - range_bounds[0]) if range_bounds else (file_size if not is_range_request else None)
         if diagnostic_logger.is_enabled():
             diagnostic_logger.log_event(
@@ -2375,7 +2692,13 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
                 request_id=request_id,
                 details={
                     "delivery_mode": "nginx_xaccel" if USE_X_ACCEL_REDIRECT else "python_stream",
+                    "worker_id": worker_id,
+                    "explicit_worker_id": has_explicit_worker_id,
                     "client_ip": client_ip,
+                    "client_port": client_port,
+                    "http_version": http_version,
+                    "nginx_conn": ingress_nginx_conn,
+                    "nginx_conn_reqs": ingress_nginx_conn_reqs,
                     "range_header": range_header,
                     "is_range_request": is_range_request,
                     "range_parse_valid": (range_bounds is not None) if is_range_request else True,
@@ -2427,6 +2750,12 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
             pending_disconnect_cleanups[file_id] = this_task
 
         async def on_stream_end(was_full_success: bool):
+            stream_diag = None
+            finalize_jid = None
+            should_deactivate = False
+            cleanup_paths = None
+            migrate_rec = None
+
             async with state_lock:
                 rec = active_file_map.get(file_id)
                 if not rec or id(rec) != record_id:
@@ -2450,33 +2779,22 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
                         )
 
                 fully_covered = is_fully_covered(rec.get("delivered_ranges", []), file_size)
+                stream_diag = {
+                    "job_id": rec.get("job_id") or resolved_job_id,
+                    "remaining_streams": remaining_streams,
+                    "delivered_ranges": list(rec.get("delivered_ranges", [])),
+                    "fully_covered": fully_covered,
+                }
 
-                if diagnostic_logger.is_enabled():
-                    diagnostic_logger.log_event(
-                        "stream_ended" if was_full_success else "stream_interrupted",
-                        job_id=rec.get("job_id") or resolved_job_id,
-                        file_id=file_id,
-                        details={
-                            "was_full_success": was_full_success,
-                            "is_range_request": is_range_request,
-                            "range_bounds": range_bounds,
-                            "remaining_streams": remaining_streams,
-                            "delivered_ranges": rec.get("delivered_ranges", []),
-                            "fully_covered": fully_covered
-                        }
-                    )
-
-                # If full byte coverage is achieved, update mobile job status to completed idempotently
+                # If full byte coverage is achieved, mark completion idempotently for post-lock DB update
                 if fully_covered:
                     jid = rec.get("job_id")
                     if jid:
-                        try:
-                            job_manager.update_job(jid, status="completed")
-                        except Exception as jm_err:
-                            print(f"Warning: Failed to update job {jid} to completed: {jm_err}")
-                        diagnostic_timing.tracker.record_delivery_end(jid, bytes_delivered=file_size)
+                        if not rec.get("completion_recorded"):
+                            rec["completion_recorded"] = True
+                            finalize_jid = jid
                         if remaining_streams == 0:
-                            diagnostic_logger.deactivate_job(jid)
+                            should_deactivate = True
 
                 # Immediate cleanup only when fully covered and no other streams are active
                 if fully_covered and remaining_streams == 0:
@@ -2485,16 +2803,66 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
                     timer = pending_disconnect_cleanups.pop(file_id, None)
                     if timer:
                         timer.cancel()
-                    cleanup_file(current_filepath, trigger="delivery_fully_covered", job_id=rec.get("job_id"), file_id=file_id)
-                    if current_filepath != filepath and os.path.exists(filepath):
-                        cleanup_file(filepath, trigger="delivery_fully_covered_original")
-                    return
-
-                # For Range requests, disconnects, or partial streams with 0 active streams, start 60s grace timer
-                if remaining_streams == 0:
-                    if rec.get("storage_type") == "tmpfs":
-                        await migrate_tmpfs_to_disk(file_id, rec)
+                    cleanup_paths = (current_filepath, rec.get("job_id"))
+                elif remaining_streams == 0:
+                    # Skip immediate tmpfs->disk migration on 1-byte probe requests (Range: bytes=0-0)
+                    is_probe_request = (is_range_request and range_bounds == (0, 1) and file_size > 1)
+                    if rec.get("storage_type") == "tmpfs" and not is_probe_request:
+                        migrate_rec = rec
                     schedule_inactivity_cleanup(rec)
+
+            if stream_diag and diagnostic_logger.is_enabled():
+                diagnostic_logger.log_event(
+                    "stream_ended" if was_full_success else "stream_interrupted",
+                    job_id=stream_diag["job_id"],
+                    file_id=file_id,
+                    details={
+                        "was_full_success": was_full_success,
+                        "worker_id": worker_id,
+                        "client_ip": client_ip,
+                        "client_port": client_port,
+                        "is_range_request": is_range_request,
+                        "range_bounds": range_bounds,
+                        "remaining_streams": stream_diag["remaining_streams"],
+                        "delivered_ranges": stream_diag["delivered_ranges"],
+                        "fully_covered": stream_diag["fully_covered"]
+                    }
+                )
+
+            if finalize_jid:
+                update_ok = False
+                for attempt in range(3):
+                    try:
+                        job_manager.update_job(finalize_jid, status="completed")
+                        update_ok = True
+                        break
+                    except Exception as jm_err:
+                        print(f"Warning: Failed to update job {finalize_jid} to completed (attempt {attempt + 1}/3): {jm_err}")
+                        if attempt < 2:
+                            await asyncio.sleep(0.1)
+                if not update_ok:
+                    async with state_lock:
+                        curr_rec = active_file_map.get(file_id)
+                        if curr_rec is not None and id(curr_rec) == record_id:
+                            curr_rec["completion_recorded"] = False
+                        pending_completion_retries.setdefault(finalize_jid, 5)
+                try:
+                    diagnostic_timing.tracker.record_delivery_end(finalize_jid, bytes_delivered=file_size)
+                finally:
+                    if should_deactivate:
+                        diagnostic_logger.deactivate_job(finalize_jid)
+            elif should_deactivate and stream_diag:
+                diagnostic_logger.deactivate_job(stream_diag["job_id"])
+
+            if cleanup_paths is not None:
+                c_path, c_jid = cleanup_paths
+                cleanup_file(c_path, trigger="delivery_fully_covered", job_id=c_jid, file_id=file_id)
+                if c_path != filepath and os.path.exists(filepath):
+                    cleanup_file(filepath, trigger="delivery_fully_covered_original")
+                return
+
+            if migrate_rec is not None:
+                await migrate_tmpfs_to_disk(file_id, migrate_rec)
 
         # Mode 1: Nginx X-Accel-Redirect delivery
         if USE_X_ACCEL_REDIRECT:
@@ -2513,6 +2881,21 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
                     pending_set = rec.setdefault("pending_requests", set())
                     pending_set.add(request_id)
                     rec.setdefault("pending_request_times", {})[request_id] = time.time()
+                    rec.setdefault("pending_request_meta", {})[request_id] = {
+                        "worker_id": worker_id,
+                        "explicit_worker_id": has_explicit_worker_id,
+                        "client_ip": client_ip,
+                        "client_port": client_port,
+                        "http_version": http_version,
+                        "range_bounds": range_bounds,
+                        "requested_bytes": requested_bytes,
+                    }
+                    ds = rec.setdefault("diag_stats", {})
+                    ds["requests_total"] = ds.get("requests_total", 0) + 1
+                    if has_explicit_worker_id:
+                        ds["requests_explicit_worker"] = ds.get("requests_explicit_worker", 0) + 1
+                    if client_port is not None:
+                        ds["requests_with_client_port"] = ds.get("requests_with_client_port", 0) + 1
                     pending_requests_count = len(pending_set)
                     registered_active_streams = rec.get("active_streams", current_active_streams)
                     registered_storage_type = rec.get("storage_type", storage_type)
@@ -2531,7 +2914,9 @@ async def deliver_file_response(request: Request, file_id: str, title: str, job_
                     request_id=request_id,
                     details={
                         "request_id": request_id,
+                        "worker_id": worker_id,
                         "client_ip": client_ip,
+                        "client_port": client_port,
                         "internal_uri": internal_uri,
                         "range_bounds": range_bounds,
                         "requested_bytes": requested_bytes,

@@ -10,9 +10,10 @@ HOST_LOG_FILE="$LOG_DIR/host_metrics.jsonl"
 SAMPLER_PID_FILE="$LOG_DIR/host_metrics.pid"
 WATCHER_PID_FILE="$LOG_DIR/host_metrics_watcher.pid"
 PCAP_PID_FILE="$LOG_DIR/tcpdump_capture.pid"
+PCAP_PATH_FILE="$LOG_DIR/tcpdump_capture.path"
 SIGNAL_FILE="$LOG_DIR/.host_sampling_active"
 PCAP_IFACE="enp0s6"
-PCAP_SNAPLEN=128
+PCAP_SNAPLEN=160
 PCAP_FILTER="tcp port 443"
 
 cd "$PROJECT_DIR"
@@ -165,25 +166,50 @@ collect_ss_json() {
         function flush_sock() {
             if (!in_sock) return
             count++
-            if (emitted < 16) {
+            if (emitted < 32) {
                 if (emitted > 0) sockets = sockets ","
                 gsub(/["\\]/, "", laddr)
                 gsub(/["\\]/, "", raddr)
-                sockets = sockets sprintf("{\"local\":\"%s\",\"remote\":\"%s\",\"state\":\"ESTAB\",\"rtt_ms\":%s,\"rttvar_ms\":%s,\"mss\":%s,\"cwnd\":%s,\"retrans\":%s,\"pacing_mbps\":%s,\"delivery_mbps\":%s,\"send_mbps\":%s,\"rcv_space\":%s,\"cc\":%s}",
+                sockets = sockets sprintf("{\"local\":\"%s\",\"remote\":\"%s\",\"state\":\"ESTAB\",\"recv_q\":%s,\"send_q\":%s,\"rtt_ms\":%s,\"rttvar_ms\":%s,\"minrtt_ms\":%s,\"rcv_rtt_ms\":%s,\"rto_ms\":%s,\"mss\":%s,\"pmtu\":%s,\"cwnd\":%s,\"ssthresh\":%s,\"unacked\":%s,\"notsent\":%s,\"retrans_unacked\":%s,\"retrans\":%s,\"lost\":%s,\"dsack_dups\":%s,\"reord_seen\":%s,\"segs_out\":%s,\"segs_in\":%s,\"data_segs_out\":%s,\"data_segs_in\":%s,\"bytes_acked\":%s,\"bytes_sent\":%s,\"bytes_retrans\":%s,\"pacing_mbps\":%s,\"delivery_mbps\":%s,\"send_mbps\":%s,\"rcv_space\":%s,\"wscale_snd\":%s,\"wscale_rcv\":%s,\"rwnd_limited_ms\":%s,\"sndbuf_limited_ms\":%s,\"busy_ms\":%s,\"cc\":%s}",
                     laddr, raddr,
+                    (recv_q != "" ? recv_q : "null"),
+                    (send_q != "" ? send_q : "null"),
                     (rtt != "" ? rtt : "null"),
                     (rttvar != "" ? rttvar : "null"),
+                    (minrtt != "" ? minrtt : "null"),
+                    (rcv_rtt != "" ? rcv_rtt : "null"),
+                    (rto != "" ? rto : "null"),
                     (mss != "" ? mss : "null"),
+                    (pmtu != "" ? pmtu : "null"),
                     (cwnd != "" ? cwnd : "null"),
+                    (ssthresh != "" ? ssthresh : "null"),
+                    (unacked != "" ? unacked : "null"),
+                    (notsent != "" ? notsent : "null"),
+                    (retrans_cur != "" ? retrans_cur : "null"),
                     (retrans != "" ? retrans : "null"),
+                    (lost != "" ? lost : "null"),
+                    (dsack_dups != "" ? dsack_dups : "null"),
+                    (reord_seen != "" ? reord_seen : "null"),
+                    (segs_out != "" ? segs_out : "null"),
+                    (segs_in != "" ? segs_in : "null"),
+                    (data_segs_out != "" ? data_segs_out : "null"),
+                    (data_segs_in != "" ? data_segs_in : "null"),
+                    (b_acked != "" ? b_acked : "null"),
+                    (b_sent != "" ? b_sent : "null"),
+                    (b_ret != "" ? b_ret : "null"),
                     (pacing != "" ? pacing : "null"),
                     (delivery != "" ? delivery : "null"),
                     (send_r != "" ? send_r : "null"),
                     (rcv_sp != "" ? rcv_sp : "null"),
+                    (ws_snd != "" ? ws_snd : "null"),
+                    (ws_rcv != "" ? ws_rcv : "null"),
+                    (rwnd_lim != "" ? rwnd_lim : "null"),
+                    (sndbuf_lim != "" ? sndbuf_lim : "null"),
+                    (busy_ms != "" ? busy_ms : "null"),
                     (cc_alg != "" ? "\"" cc_alg "\"" : "null"))
                 emitted++
             }
-            in_sock=0; laddr=""; raddr=""; rtt=""; rttvar=""; mss=""; cwnd=""; retrans=""; pacing=""; delivery=""; send_r=""; rcv_sp=""; cc_alg=""
+            in_sock=0; recv_q=""; send_q=""; laddr=""; raddr=""; rtt=""; rttvar=""; minrtt=""; rcv_rtt=""; rto=""; mss=""; pmtu=""; cwnd=""; ssthresh=""; unacked=""; notsent=""; retrans_cur=""; retrans=""; lost=""; dsack_dups=""; reord_seen=""; segs_out=""; segs_in=""; data_segs_out=""; data_segs_in=""; b_acked=""; b_sent=""; b_ret=""; pacing=""; delivery=""; send_r=""; rcv_sp=""; ws_snd=""; ws_rcv=""; rwnd_lim=""; sndbuf_lim=""; busy_ms=""; cc_alg=""
         }
         BEGIN { count=0; emitted=0; sockets=""; in_sock=0 }
         /^[ \t]/ {
@@ -198,16 +224,37 @@ collect_ss_json() {
                 } else if (match($0, /rtt:[0-9.]+/)) {
                     rtt = substr($0, RSTART + 4, RLENGTH - 4)
                 }
+                if (match($0, /rto:[0-9.]+/)) {
+                    rto = substr($0, RSTART + 4, RLENGTH - 4)
+                }
                 if (match($0, /mss:[0-9]+/)) {
                     mss = substr($0, RSTART + 4, RLENGTH - 4)
                 }
                 if (match($0, /cwnd:[0-9]+/)) {
                     cwnd = substr($0, RSTART + 5, RLENGTH - 5)
                 }
+                if (match($0, /unacked:[0-9]+/)) {
+                    unacked = substr($0, RSTART + 8, RLENGTH - 8)
+                }
+                if (match($0, /notsent:[0-9]+/)) {
+                    notsent = substr($0, RSTART + 8, RLENGTH - 8)
+                }
                 if (match($0, /retrans:[0-9]+\/[0-9]+/)) {
                     rstr = substr($0, RSTART + 8, RLENGTH - 8)
                     slash = index(rstr, "/")
-                    if (slash > 0) retrans = substr(rstr, slash + 1)
+                    if (slash > 0) {
+                        retrans_cur = substr(rstr, 1, slash - 1)
+                        retrans = substr(rstr, slash + 1)
+                    }
+                }
+                if (match($0, /bytes_acked:[0-9]+/)) {
+                    b_acked = substr($0, RSTART + 12, RLENGTH - 12)
+                }
+                if (match($0, /bytes_sent:[0-9]+/)) {
+                    b_sent = substr($0, RSTART + 11, RLENGTH - 11)
+                }
+                if (match($0, /bytes_retrans:[0-9]+/)) {
+                    b_ret = substr($0, RSTART + 14, RLENGTH - 14)
                 }
                 if (match($0, /pacing_rate [0-9.]+[A-Za-z]*bps/)) {
                     pacing = rate_to_mbps(substr($0, RSTART + 12, RLENGTH - 12))
@@ -221,6 +268,56 @@ collect_ss_json() {
                 if (match($0, /rcv_space:[0-9]+/)) {
                     rcv_sp = substr($0, RSTART + 10, RLENGTH - 10)
                 }
+                if (match($0, /wscale:[0-9]+,[0-9]+/)) {
+                    wstr = substr($0, RSTART + 7, RLENGTH - 7)
+                    cm = index(wstr, ",")
+                    if (cm > 0) {
+                        ws_snd = substr(wstr, 1, cm - 1)
+                        ws_rcv = substr(wstr, cm + 1)
+                    }
+                }
+                if (match($0, /rwnd_limited:[0-9.]+ms/)) {
+                    rwnd_lim = substr($0, RSTART + 13, RLENGTH - 15)
+                }
+                if (match($0, /sndbuf_limited:[0-9.]+ms/)) {
+                    sndbuf_lim = substr($0, RSTART + 15, RLENGTH - 17)
+                }
+                if (match($0, /busy:[0-9.]+ms/)) {
+                    busy_ms = substr($0, RSTART + 5, RLENGTH - 7)
+                }
+                if (match($0, /minrtt:[0-9.]+/)) {
+                    minrtt = substr($0, RSTART + 7, RLENGTH - 7)
+                }
+                if (match($0, /rcv_rtt:[0-9.]+/)) {
+                    rcv_rtt = substr($0, RSTART + 8, RLENGTH - 8)
+                }
+                if (match($0, /pmtu:[0-9]+/)) {
+                    pmtu = substr($0, RSTART + 5, RLENGTH - 5)
+                }
+                if (match($0, /ssthresh:[0-9]+/)) {
+                    ssthresh = substr($0, RSTART + 9, RLENGTH - 9)
+                }
+                if (match($0, /lost:[0-9]+/)) {
+                    lost = substr($0, RSTART + 5, RLENGTH - 5)
+                }
+                if (match($0, /dsack_dups:[0-9]+/)) {
+                    dsack_dups = substr($0, RSTART + 11, RLENGTH - 11)
+                }
+                if (match($0, /reord_seen:[0-9]+/)) {
+                    reord_seen = substr($0, RSTART + 11, RLENGTH - 11)
+                }
+                if (match($0, /segs_out:[0-9]+/)) {
+                    segs_out = substr($0, RSTART + 9, RLENGTH - 9)
+                }
+                if (match($0, /segs_in:[0-9]+/)) {
+                    segs_in = substr($0, RSTART + 8, RLENGTH - 8)
+                }
+                if (match($0, /data_segs_out:[0-9]+/)) {
+                    data_segs_out = substr($0, RSTART + 14, RLENGTH - 14)
+                }
+                if (match($0, /data_segs_in:[0-9]+/)) {
+                    data_segs_in = substr($0, RSTART + 13, RLENGTH - 13)
+                }
                 if ($0 ~ /(^|[ \t])bbr([ \t]|$)/) cc_alg = "bbr"
                 else if ($0 ~ /(^|[ \t])cubic([ \t]|$)/) cc_alg = "cubic"
             }
@@ -229,12 +326,14 @@ collect_ss_json() {
         NF >= 4 {
             flush_sock()
             in_sock=1
+            recv_q=$1
+            send_q=$2
             laddr=$3
             raddr=$4
         }
         END {
             flush_sock()
-            printf "\"tcp_estab_count\":%d,\"tcp_sockets\":[%s]", count, sockets
+            printf "\"tcp_estab_count\":%d,\"tcp_sockets_truncated\":%s,\"tcp_sockets\":[%s]", count, (count > 32 ? "true" : "false"), sockets
         }
     ' <<< "$ss_out"
 }
@@ -544,18 +643,27 @@ run_host_sampler() {
                     ')
                 fi
 
-                local ss_json ts
+                local ss_json ts sampling_gap="false" warn_items="" diag_warnings_json="[]"
                 ss_json=$(collect_ss_json)
                 ts=$(get_utc_timestamp)
+                if awk -v dt="$dt" 'BEGIN { exit !(dt > 0.85) }'; then
+                    sampling_gap="true"
+                fi
+                [[ -z "$net_iface" ]] && warn_items="${warn_items:+$warn_items,}\"net_iface_unavailable\""
+                [[ -z "$disk_dev" ]] && warn_items="${warn_items:+$warn_items,}\"disk_dev_unavailable\""
+                if [[ -f "$SIGNAL_FILE" && ! -f "$PCAP_PID_FILE" ]]; then
+                    warn_items="${warn_items:+$warn_items,}\"pcap_capture_inactive\""
+                fi
+                [[ -n "$warn_items" ]] && diag_warnings_json="[$warn_items]"
 
                 if [[ "$have_flock" -eq 1 ]]; then
                     {
-                        flock -x 9 && printf '{"timestamp":"%s","interval_s":%s,%s,"cpu_cores":%s,%s,"nginx_workers":%s,%s,%s,%s,%s,%s,%s,%s,%s}\n' \
-                            "$ts" "$dt" "$cpu_json" "$cores_json" "$load_json" "$nginx_json" "$mem_json" "$swap_act_json" "$psi_json" "$cont_json" "$net_json" "$disk_json" "$snmp_json" "$ss_json" >&9
+                        flock -x 9 && printf '{"timestamp":"%s","interval_s":%s,"sampling_gap":%s,"diag_warnings":%s,%s,"cpu_cores":%s,%s,"nginx_workers":%s,%s,%s,%s,%s,%s,%s,%s,%s}\n' \
+                            "$ts" "$dt" "$sampling_gap" "$diag_warnings_json" "$cpu_json" "$cores_json" "$load_json" "$nginx_json" "$mem_json" "$swap_act_json" "$psi_json" "$cont_json" "$net_json" "$disk_json" "$snmp_json" "$ss_json" >&9
                     } 9>> "$HOST_LOG_FILE" 2>/dev/null || true
                 else
-                    printf '{"timestamp":"%s","interval_s":%s,%s,"cpu_cores":%s,%s,"nginx_workers":%s,%s,%s,%s,%s,%s,%s,%s,%s}\n' \
-                        "$ts" "$dt" "$cpu_json" "$cores_json" "$load_json" "$nginx_json" "$mem_json" "$swap_act_json" "$psi_json" "$cont_json" "$net_json" "$disk_json" "$snmp_json" "$ss_json" >> "$HOST_LOG_FILE" 2>/dev/null || true
+                    printf '{"timestamp":"%s","interval_s":%s,"sampling_gap":%s,"diag_warnings":%s,%s,"cpu_cores":%s,%s,"nginx_workers":%s,%s,%s,%s,%s,%s,%s,%s,%s}\n' \
+                        "$ts" "$dt" "$sampling_gap" "$diag_warnings_json" "$cpu_json" "$cores_json" "$load_json" "$nginx_json" "$mem_json" "$swap_act_json" "$psi_json" "$cont_json" "$net_json" "$disk_json" "$snmp_json" "$ss_json" >> "$HOST_LOG_FILE" 2>/dev/null || true
                 fi
             fi
         fi
@@ -578,7 +686,7 @@ run_host_sampler() {
             prev_nginx_ticks["$pid"]="${curr_nginx_ticks[$pid]}"
         done
 
-        sleep 1 || break
+        sleep 0.5 || break
     done
 
     rm -f "$SAMPLER_PID_FILE"
@@ -710,49 +818,58 @@ start_packet_capture() {
         return 1
     fi
 
-    rm -f "$PCAP_PID_FILE"
+    rm -f "$PCAP_PID_FILE" "$PCAP_PATH_FILE"
     mkdir -p "$LOG_DIR"
 
-    local old_pcap rm_err
-    for old_pcap in "$LOG_DIR"/capture_*.pcap; do
-        if [[ -e "$old_pcap" || -L "$old_pcap" ]]; then
-            if ! rm_err=$(rm -- "$old_pcap" 2>&1); then
-                echo "ERROR: Failed to delete previous capture '$old_pcap': ${rm_err:-unknown error}" >&2
-                return 1
-            fi
+    # Clean up any stale incomplete temporary captures from previous crashed runs
+    local stale_tmp
+    for stale_tmp in "$LOG_DIR"/capture_tmp_*.pcap; do
+        if [[ -e "$stale_tmp" || -L "$stale_tmp" ]]; then
+            rm -f -- "$stale_tmp"
         fi
     done
 
-    local ts_tag job_tag pcap_file
+    local ts_tag job_tag pcap_suffix pcap_tmp_file pcap_final_file
     ts_tag=$(date -u +"%Y%m%dT%H%M%SZ" 2>/dev/null || echo "$$")
     job_tag=$(tr -cd 'A-Za-z0-9_-' < "$SIGNAL_FILE" 2>/dev/null | head -c 24 || true)
-    pcap_file="$LOG_DIR/capture_${ts_tag}${job_tag:+_${job_tag}}.pcap"
-    if [[ -e "$pcap_file" ]]; then
-        pcap_file="$LOG_DIR/capture_${ts_tag}${job_tag:+_${job_tag}}_$$_${RANDOM}.pcap"
+    pcap_suffix="${ts_tag}${job_tag:+_${job_tag}}"
+    if [[ -e "$LOG_DIR/capture_${pcap_suffix}.pcap" || -e "$LOG_DIR/capture_tmp_${pcap_suffix}.pcap" ]]; then
+        pcap_suffix="${pcap_suffix}_$$_${RANDOM}"
     fi
+    pcap_tmp_file="$LOG_DIR/capture_tmp_${pcap_suffix}.pcap"
 
-    nohup tcpdump -i "$PCAP_IFACE" -p -s "$PCAP_SNAPLEN" -n -U -w "$pcap_file" $PCAP_FILTER >/dev/null 2>&1 < /dev/null &
+    nohup tcpdump -i "$PCAP_IFACE" -p -s "$PCAP_SNAPLEN" -n -U -w "$pcap_tmp_file" $PCAP_FILTER >/dev/null 2>&1 < /dev/null &
     local new_pid=$!
     echo "$new_pid" > "$PCAP_PID_FILE"
-    chmod 600 "$PCAP_PID_FILE"
+    echo "$pcap_tmp_file" > "$PCAP_PATH_FILE"
+    chmod 600 "$PCAP_PID_FILE" "$PCAP_PATH_FILE"
 
     sleep 0.2
     if is_pcap_pid_valid "$new_pid"; then
-        echo "Packet capture started (PID $new_pid) -> $pcap_file"
+        echo "Packet capture started (PID $new_pid) -> $pcap_tmp_file"
         return 0
     else
-        rm -f "$PCAP_PID_FILE"
+        rm -f "$PCAP_PID_FILE" "$PCAP_PATH_FILE" "$pcap_tmp_file"
         echo "WARNING: tcpdump failed to start on $PCAP_IFACE (check permissions/interface)." >&2
         return 1
     fi
 }
 
 stop_packet_capture() {
+    local pcap_tmp_file=""
+    if [[ -r "$PCAP_PATH_FILE" ]]; then
+        pcap_tmp_file=$(cat "$PCAP_PATH_FILE" 2>/dev/null | tr -d '\r\n' || true)
+    fi
+
     if [[ ! -f "$PCAP_PID_FILE" ]]; then
+        if [[ -n "$pcap_tmp_file" && -e "$pcap_tmp_file" ]]; then
+            rm -f -- "$pcap_tmp_file"
+        fi
+        rm -f "$PCAP_PATH_FILE"
         return 0
     fi
 
-    local pid
+    local pid stopped_clean=0
     pid=$(cat "$PCAP_PID_FILE" 2>/dev/null | tr -d '[:space:]' || true)
     if is_pcap_pid_valid "$pid"; then
         kill -TERM "$pid" 2>/dev/null || true
@@ -765,9 +882,30 @@ stop_packet_capture() {
             echo "WARNING: Packet capture (PID $pid) did not exit after SIGTERM." >&2
             return 1
         fi
+        stopped_clean=1
         echo "Packet capture stopped (PID $pid)."
     fi
-    rm -f "$PCAP_PID_FILE"
+
+    rm -f "$PCAP_PID_FILE" "$PCAP_PATH_FILE"
+
+    if [[ "$stopped_clean" -eq 1 && -n "$pcap_tmp_file" && -s "$pcap_tmp_file" ]]; then
+        local pcap_final_file="${pcap_tmp_file/\/capture_tmp_/\/capture_}"
+        if mv -f -- "$pcap_tmp_file" "$pcap_final_file"; then
+            local old_pcap rm_err
+            for old_pcap in "$LOG_DIR"/capture_*.pcap; do
+                if [[ ( -e "$old_pcap" || -L "$old_pcap" ) && "$old_pcap" != "$pcap_final_file" ]]; then
+                    if ! rm_err=$(rm -- "$old_pcap" 2>&1); then
+                        echo "WARNING: Failed to delete previous capture '$old_pcap': ${rm_err:-unknown error}" >&2
+                    fi
+                fi
+            done
+        else
+            echo "WARNING: Failed to finalize capture '$pcap_tmp_file'; removing incomplete file." >&2
+            rm -f -- "$pcap_tmp_file"
+        fi
+    elif [[ -n "$pcap_tmp_file" && ( -e "$pcap_tmp_file" || -L "$pcap_tmp_file" ) ]]; then
+        rm -f -- "$pcap_tmp_file"
+    fi
 }
 
 status_packet_capture() {
@@ -825,7 +963,7 @@ run_host_watcher() {
                 stop_packet_capture >/dev/null 2>&1 || true
             fi
         fi
-        sleep 0.25 || break
+        sleep 0.1 || break
     done
 
     stop_host_sampler >/dev/null 2>&1 || true
